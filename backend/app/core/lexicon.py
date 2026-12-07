@@ -23,8 +23,14 @@ import re
 SPECIAL_DIR_TYPES: dict[str, str] = {
     "特典": "SP",
     "映像特典": "SP",
+    "特典映像": "SP",
+    "特典影像": "SP",
+    "影像特典": "SP",
     "特别篇": "SP",
     "花絮": "SP",
+    "图集": "SP",
+    "扫图": "SP",
+    "画集": "SP",
     "bonus": "SP",
     "extra": "SP",
     "extras": "SP",
@@ -52,6 +58,10 @@ DEFAULT_SPECIAL_DIR_NAME_ITEMS = (
     "Specials",
     "特典",
     "映像特典",
+    "特典映像",
+    "特典影像",
+    "图集",
+    "扫图",
     "CDs",
     "Scans",
     "Bonus",
@@ -94,6 +104,15 @@ BUILTIN_GENERIC_DIRS = {
     "tv",
     "movies",
     "movie",
+    "film",
+    "films",
+    "ona",
+    "onas",
+    "other",
+    "others",
+    "manga",
+    "comic",
+    "comics",
     "media",
     "videos",
     "video",
@@ -106,6 +125,13 @@ BUILTIN_GENERIC_DIRS = {
     "fonts",
     "cds",
     "scans",
+    "图集",
+    "扫图",
+    "画集",
+    "特典映像",
+    "特典影像",
+    "映像特典",
+    "影像特典",
     "sp",
     "sps",
     "specials",
@@ -145,9 +171,40 @@ DIR_SPECIAL_RULE_NAMES = (
     "bonus",
     "特典",
     "映像特典",
+    "特典映像",
+    "特典影像",
+    "影像特典",
     "特别篇",
     "花絮",
+    "图集",
+    "扫图",
 )
+
+
+_PARAM_DIR_HEAD_RE = re.compile(r"^([A-Za-z\u4e00-\u9fff]+)(?:\s*[\(\[（【]|_)")
+_PARAM_DIR_TECH_RE = re.compile(
+    r"(?i)(?:\d+\s*[svem](?:\d+[ev])?|bdrip|web-?dl|web-?rip|dvdrip|uhd|hdr|sdr"
+    r"|2160p|1080p|720p|576p|480p|476p|4k|x264|x265|h\.?264|h\.?265|hevc|avc"
+    r"|flac|aac|ac3|mp4|mkv|\bdub\b|\bsub\b)"
+)
+
+
+def is_named_dir_match(name: str, target_names: set[str]) -> bool:
+    """判断目录名是否命中指定分类集合；同时支持带计数/压制参数的写法（如 Extras (30V)_BDrip_720P）。"""
+    cleaned = str(name or "").strip()
+    if not cleaned:
+        return False
+    lowered = cleaned.lower()
+    if lowered in target_names:
+        return True
+    match = _PARAM_DIR_HEAD_RE.match(cleaned)
+    if not match:
+        return False
+    head = match.group(1).lower()
+    if head not in target_names:
+        return False
+    tail = cleaned[match.end(1) :]
+    return bool(_PARAM_DIR_TECH_RE.search(tail))
 
 
 def split_dir_names(value: object) -> set[str]:

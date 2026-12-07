@@ -8,30 +8,33 @@ from .lexicon import TECH_VERSION_RE
 
 BRACKET_RE = re.compile(r"\[([^\[\]]+)\]")
 
-_RESOLUTION_RE = re.compile(r"(?i)(2160p|1080p|720p|576p|480p|4k|8k|(?<![0-9])([0-9]{3,4})x([0-9]{3,4})(?![0-9]))")
+_RESOLUTION_RE = re.compile(r"(?i)(2160p|1080p|720p|576p|480p|476p|4k|8k|(?<![0-9])([0-9]{3,4})x([0-9]{3,4})(?![0-9]))")
 _CODEC_RE = re.compile(r"(?i)(x265|x264|h\.?265|h\.?264|hevc|avc|av1|vp9)")
 _SOURCE_RE = re.compile(
-    r"(?i)(blu-?ray|bdremux|bdrip|web-?dl|web-?rip|web|hdtv|dvdrip|dvd|bd)"
+    r"(?i)(uhdbdrip|uhdbd|blu-?ray|bdremux|bdrip|web-?dl|web-?rip|web|hdtv|dvdrip|dvd|bd)"
 )
 _AUDIO_RE = re.compile(r"(?i)(truehd|dts-?hd|flac|eac3|ac3|aac|opus|alac|mp3)")
 _BITDEPTH_RE = re.compile(r"(?i)(ma10p|10-?bit|12-?bit|8-?bit)")
-_HDR_RE = re.compile(r"(?i)(hdr10\+|hdr10|hdr|dolby.?vision|dovi)")
+_HDR_RE = re.compile(r"(?i)(hdr10\+|hdr10|hdr|sdr|dolby.?vision|dovi)")
 _SUB_RE = re.compile(r"(?i)\b(chs|cht|gb|big5|jpn|eng|jpsc|jptc|sc|tc)\b")
 
 # 用于判断方括号内容是否“整段都是技术标签”
 # 合集区间（01-13 / 41-50）、连载状态（Fin / Complete / 完结 / 全集）也算标签，
 # 这样 [BD 01-13 Fin]、[41-50] 这类整段是发布信息的方括号会整体丢弃，不混进作品名。
 _TAG_TOKEN_RE = re.compile(
-    r"(?i)(2160p|1080p|720p|576p|480p|4k|8k"
+    r"(?i)(2160p|1080p|720p|576p|480p|476p|4k|8k"
     r"|x265|x264|h\.?265|h\.?264|hevc|avc|av1|vp9"
-    r"|blu-?ray|bdremux|bdrip|web-?dl|web-?rip|web|hdtv|dvdrip|dvd|bd"
-    r"|truehd|dts-?hd|flac|eac3|ac3|aac|opus|alac|mp3"
+    r"|uhdbdrip|uhdbd|uhd|blu-?ray|bdremux|bdrip|web-?dl|web-?rip|web|hdtv|dvdrip|dvd|bd"
+    r"|remastered|remaster|repack|proper|uncensored"
+    r"|(?:truehd|dts-?hd|flac|eac3|ac3|aac|opus|alac|mp3)(?:x\d+)?"
     r"|ma10p|hi10p|hi422p|hi444pp|10-?bit|12-?bit|8-?bit"
-    r"|hdr10\+|hdr10|hdr|dovi"
+    r"|hdr10\+|hdr10|hdr|sdr|dovi"
     r"|mp4|mkv|avi|ts|m2ts|flv|wmv|rmvb|mov"
-    r"|chs|cht|gb|big5|jpn|eng|jpsc|jptc|sc|tc|multi|简体|繁体|简繁"
+    r"|chs|cht|gb|big5|jpn|eng|jpsc|jptc|sc|tc|multi|dub|sub"
+    r"|简繁外挂|简繁内挂|简繁内封|简繁内嵌|外挂|内挂|内封|内嵌|双语|简体|繁体|简繁|国日|粤日|国语|日语|无损"
     r"|ver(?:sion)?\.?"
     r"|[0-9]{3,4}x[0-9]{3,4}"
+    r"|(?:19|20)\d{2}-\d{2}-\d{2}"
     r"|(?<![A-Za-z0-9])[0-9]{1,3}\s*[-~～]\s*[0-9]{1,3}(?![0-9])"
     r"|\bfin\b|\bcomplete\b|完结|全集|合集|全\s*[0-9]{1,3}\s*[话話集])"
 )

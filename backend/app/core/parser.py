@@ -11,7 +11,7 @@ import re
 from pathlib import Path
 
 from .fields import FIELD_REGISTRY
-from .lexicon import OVA_DIR_NAMES, SPECIAL_DIR_TYPES
+from .lexicon import OVA_DIR_NAMES, SPECIAL_DIR_TYPES, is_named_dir_match
 from .rules import Rule, chinese_to_int, match_rules
 from .techname import BRACKET_RE, extract_group, extract_tech, extract_year, is_tag_content
 
@@ -44,20 +44,25 @@ def detect_collection(text: str) -> str:
 RELEASE_NOISE_RE = re.compile(
     r"(?i)bd[\s-]*box|blu-?ray[\s-]*box"
     r"|(?<![A-Za-z0-9])[0-9]{1,3}\s*[-~～]\s*[0-9]{1,3}(?![0-9])"
-    r"|\b(?:fin|complete)\b"
+    r"|\b(?:fin|complete|remastered|remaster)\b"
     r"|全\s*[0-9]{1,3}\s*[话話集]|完结|全集|合集"
-    r"|\b(?:bd|bdrip|bdremux|blu-?ray|hdtv|dvdrip|web-?dl|web-?rip)\b"
+    r"|简繁外挂|简繁内挂|简繁内封|简繁内嵌|外挂|内挂|内封|内嵌"
+    r"|\b(?:uhdbdrip|uhdbd|bd|bdrip|bdremux|blu-?ray|hdtv|dvdrip|web-?dl|web-?rip)\b"
+    r"|\b(?:flac|aac|ac3|eac3|dts-?hd|truehd)x\d+\b"
+    r"|\b(?:dub|sub)(?:\s+(?:jpn|chs|cht|eng|sc|tc))+\b"
 )
-# 目录名末尾的媒体形态后缀（如 “- TV + OVA”“- Movie”），属于发布信息
+# 目录名末尾的媒体形态后缀（如 “- TV + OVA”“- Movie”“_TV+Film+Manga+CD+Other”），属于发布信息
 MEDIA_SUFFIX_RE = re.compile(
-    r"(?i)\s*[-–—]\s*(?:TV|OVA|OAD|MOVIE|WEB|SP)(?:\s*[+＋]\s*(?:TV|OVA|OAD|MOVIE|WEB|SP))*\s*$"
+    r"(?i)(?:\s*[-–—]\s*|_)(?:TV|OVA|OAD|ONA|MOVIE|FILM|MANGA|CD|CDS|OTHER|WEB|SP|EXTRAS|BONUS)"
+    r"(?:\s*[+＋]\s*(?:TV|OVA|OAD|ONA|MOVIE|FILM|MANGA|CD|CDS|OTHER|WEB|SP|EXTRAS|BONUS))*"
+    r"(?:[\s_].*)?$"
 )
 
 
 def strip_release_noise(text: str) -> str:
     """去掉区间 / 完结 / BD 等发布标记，避免它们留在作品名里。"""
-    cleaned = RELEASE_NOISE_RE.sub(" ", text or "")
-    cleaned = MEDIA_SUFFIX_RE.sub("", cleaned)
+    cleaned = MEDIA_SUFFIX_RE.sub("", text or "")
+    cleaned = RELEASE_NOISE_RE.sub(" ", cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned)
     return cleaned.strip(" -_.·:：@")
 
@@ -215,9 +220,9 @@ def _pick_title(dirs: list[str], dir_results: list[dict], settings: dict, media_
             continue
         if part.strip().lower() in OVA_DIR_NAMES:
             continue
-        if part.strip().lower() in SPECIAL_DIR_TYPES:
+        if is_named_dir_match(part, set(SPECIAL_DIR_TYPES)):
             continue
-        if part.strip().lower() in generic_names:
+        if is_named_dir_match(part, generic_names):
             continue
         candidate = clean_dir_title(part)
         if len(candidate) >= min_length:

@@ -34,6 +34,7 @@ from .lexicon import (
     OVA_DIR_NAMES,
     SEASON_DIR_NAME_RE,
     VERSION_MARK_RE,
+    is_named_dir_match,
     split_dir_names,
     special_dir_name_set,
 )
@@ -121,7 +122,12 @@ def _paren_repl(match: re.Match[str]) -> str:
 
 def filename_segment(stem: str, episode: int | None = None) -> str:
     """从文件名里提取作品名候选（不含扩展名）。"""
-    text = _strip_known_group(stem or "")
+    raw = stem or ""
+    if ";" in raw:
+        head, tail = raw.split(";", 1)
+        if head.strip() and is_tag_content(tail):
+            raw = head
+    text = _strip_known_group(raw)
     text = BRACKET_RE.sub(_bracket_repl, text)
     text = re.sub(r"[（(]([^）)]*)[）)]", _paren_repl, text)
 
@@ -137,13 +143,15 @@ def filename_segment(stem: str, episode: int | None = None) -> str:
     text = strip_release_noise(text)
     text = text.replace("_", " ")
     text = _SPLIT_RE.sub(" ", text)
-    text = re.sub(r"\s+", " ", text).strip(" -_.·:：@")
+    # 去掉末尾的“作品名. TV / ONA / OVA / Movie”形态后缀（保留词内单词）
+    text = re.sub(r"(?i)(?:\.\s*|\s+)(?:TV|ONA|OVA|OAD|MOVIE)\s*$", "", text)
+    text = re.sub(r"\s+", " ", text).strip(" -_.·:：@;")
 
     # 还有分隔符时取最长的一段（通常是作品名，后面是副标题 / 标签）
-    pieces = [piece.strip(" -_.·:：@") for piece in re.split(r"\s+-\s+", text) if piece.strip()]
+    pieces = [piece.strip(" -_.·:：@;") for piece in re.split(r"\s+-\s+", text) if piece.strip()]
     if len(pieces) > 1:
         text = max(pieces, key=len)
-    return text.strip(" -_.·:：@")
+    return text.strip(" -_.·:：@;")
 
 
 def _generic_dirs(settings: dict) -> set[str]:
@@ -154,7 +162,7 @@ def _generic_dirs(settings: dict) -> set[str]:
 
 def _is_organizer_dir(name: str, generic: set[str]) -> bool:
     lowered = name.strip().lower()
-    return lowered in generic or bool(SEASON_DIR_NAME_RE.fullmatch(lowered))
+    return is_named_dir_match(name, generic) or bool(SEASON_DIR_NAME_RE.fullmatch(lowered))
 
 
 def folder_candidates(rel_path: str, settings: dict, min_length: int) -> list[str]:
@@ -392,6 +400,56 @@ def apply_identification(
             row["fields"]["series"] = title
             if year is not None:
                 row["fields"]["year"] = year
+
+    # 同顶层作品目录下“纯特典作品组”自动并入该目录下唯一的主作品（解决外层中文目录 + 内层英文 VCB 拆成两组）
+    main_works_by_top: dict[tuple[str, str], dict[str, tuple[str, int | None]]] = {}
+    works_rows: dict[str, list[dict]] = {}
+    for row in videos:
+        ident = row.get("identify") or {}
+        wid = str(ident.get("work_id") or "")
+        if not wid:
+            continue
+        works_rows.setdefault(wid, []).append(row)
+        rel_parts = [p for p in str(row.get("rel_path") or "").replace("\\", "/").split("/") if p]
+        if len(rel_parts) < 2:
+            continue
+        top_key = (str(row.get("group_id") or ""), rel_parts[0])
+        if str(row.get("kind") or "") in ("episode", "movie"):
+            main_works_by_top.setdefault(top_key, {})[wid] = (
+                str(ident.get("title") or ""),
+                ident.get("year") if isinstance(ident.get("year"), int) else None,
+            )
+
+    for wid, rows in list(works_rows.items()):
+        if not all(str(r.get("kind") or "") == "special" for r in rows):
+            continue
+        if any(str((r.get("identify") or {}).get("source") or "") in ("assignment", "manual", "alias") for r in rows):
+            continue
+        top_keys = set()
+        for r in rows:
+            rel_parts = [p for p in str(r.get("rel_path") or "").replace("\\", "/").split("/") if p]
+            if len(rel_parts) >= 2:
+                top_keys.add((str(r.get("group_id") or ""), rel_parts[0]))
+        if len(top_keys) != 1:
+            continue
+        only_top = next(iter(top_keys))
+        candidates_main = main_works_by_top.get(only_top) or {}
+        if len(candidates_main) != 1:
+            continue
+        target_wid, (target_title, target_year) = next(iter(candidates_main.items()))
+        if target_wid == wid or not target_title:
+            continue
+        for r in rows:
+            ident = r["identify"]
+            ident["work_id"] = target_wid
+            ident["title"] = target_title
+            ident["year"] = target_year
+            ident["reason"] = f"与同目录主作品「{target_title}」自动合并归属"
+            r["fields"]["series"] = target_title
+            r["title"] = target_title
+            if target_year is not None:
+                r["fields"]["year"] = target_year
+                r["year"] = target_year
 
     return scan
 

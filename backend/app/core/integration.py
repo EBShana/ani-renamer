@@ -115,6 +115,20 @@ def _resolve_target_dir(raw: str, media_root: Path) -> Path:
     return resolved
 
 
+def _to_int(value: object) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        return int(text)
+    except ValueError:
+        return None
+
+
 def _bind_scan_to_metadata(
     scan: dict[str, Any],
     meta: dict[str, Any],
@@ -175,15 +189,15 @@ def _bind_scan_to_metadata(
         if row.get("kind") == "episode":
             if forced_season is not None:
                 fields["season"] = int(forced_season)
-            elif fields.get("season") is None:
+            elif _to_int(fields.get("season")) is None:
                 fields["season"] = 1
-        elif row.get("kind") == "special" and fields.get("season") is None:
+        elif row.get("kind") == "special" and _to_int(fields.get("season")) is None:
             fields["season"] = 0
 
-        season_val = fields.get("season")
-        ep_val = fields.get("episode")
-        if season_val is not None and ep_val is not None:
-            ep_meta = episodes_map.get(f"{int(season_val)}:{int(ep_val)}")
+        season_int = _to_int(fields.get("season"))
+        ep_int = _to_int(fields.get("episode"))
+        if season_int is not None and ep_int is not None:
+            ep_meta = episodes_map.get(f"{season_int}:{ep_int}")
             if isinstance(ep_meta, dict):
                 if ep_meta.get("name"):
                     fields["ep_title"] = str(ep_meta["name"])
@@ -301,9 +315,9 @@ def run_ingest(
         if season is not None:
             seasons_set.add(int(season))
         for row in videos:
-            s = (row.get("fields") or {}).get("season")
+            s = _to_int((row.get("fields") or {}).get("season"))
             if s is not None:
-                seasons_set.add(int(s))
+                seasons_set.add(s)
             elif row.get("kind") == "special":
                 seasons_set.add(0)
             else:

@@ -209,6 +209,16 @@ BUILTIN_RULES: list[Rule] = [
         sample="[Group] Frieren - 01 [1080p]",
     ),
     Rule(
+        "fn-semicolon-episode",
+        "分号前集号",
+        "filename",
+        "episode",
+        33,
+        r"(?<![0-9A-Za-z])(?P<episode>\d{1,3})(?![0-9])(?:v(?P<version>\d))?(?:\s*\([^)]{1,24}\))?\s*;",
+        description="识别“作品名 (年份) 01; BD_1080P”或“21 (On Air); BD”这类分号前集号",
+        sample="Neon Genesis Evangelion. TV (2003) 01; BD_1080P_h264_aac",
+    ),
+    Rule(
         "fn-tail-episode",
         "结尾集号",
         "filename",

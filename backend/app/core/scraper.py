@@ -38,6 +38,20 @@ def normalize_metadata_source(value: object) -> str:
     return text if text in METADATA_SOURCES else "hybrid"
 
 
+def _to_int(value: object) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        return int(text)
+    except ValueError:
+        return None
+
+
 def _has_cjk(text: str) -> bool:
     return bool(_HAS_CJK_RE.search(text or ""))
 
@@ -483,17 +497,15 @@ def scrape_work(
 
     for entry in video_entries:
         vpath = Path(str(entry["target_path"]))
-        season = entry.get("season")
-        episode = entry.get("episode")
         kind = str(entry.get("kind") or "episode")
-        if season is None:
-            season = 0 if kind == "special" else 1
-        season_int = int(season)
+        season_int = _to_int(entry.get("season"))
+        if season_int is None:
+            season_int = 0 if kind == "special" else 1
         seen_seasons.add(season_int)
 
-        if episode is None:
+        ep_int = _to_int(entry.get("episode"))
+        if ep_int is None:
             continue
-        ep_int = int(episode)
         ep_meta = episodes_map.get(f"{season_int}:{ep_int}")
         if write_nfo:
             nfo_path = vpath.with_suffix(".nfo")
@@ -632,15 +644,15 @@ def scrape_operation(
                 "entries": [],
             },
         )
-        season_val = fields.get("season")
+        season_val = _to_int(fields.get("season"))
         if season_val is None:
             season_val = 0 if kind == "special" else 1
-        bucket["seasons"].add(int(season_val))
+        bucket["seasons"].add(season_val)
         bucket["entries"].append(
             {
                 "target_path": str(target_path),
-                "season": int(season_val),
-                "episode": fields.get("episode"),
+                "season": season_val,
+                "episode": _to_int(fields.get("episode")),
                 "kind": kind,
                 "ep_title": str(fields.get("ep_title") or ""),
             }

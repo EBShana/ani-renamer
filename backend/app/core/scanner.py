@@ -8,7 +8,7 @@ from pathlib import Path
 
 from ..scanner_helpers import is_under
 from .filetypes import ASSET_ONLY_EXTENSIONS, CATEGORY_ORDER, VIDEO_EXTENSIONS, category_for
-from .lexicon import OVA_DIR_NAMES
+from .lexicon import OVA_DIR_NAMES, is_named_dir_match
 from .parser import parse_asset, parse_file, renumber_specials
 from .pattern import annotate_pattern, prepare_patterns
 from .rules import Rule
@@ -183,7 +183,7 @@ def _walk(directory: Path, ctx: _Context, entries: list[os.DirEntry] | None = No
                 # move：忽略历史标记文件，保证切换策略后 OVA 能被扫到
                 _walk(sub, ctx, ctx.entries(sub))
                 continue
-            if ctx.ignore_special and lowered in ctx.special_names:
+            if ctx.ignore_special and is_named_dir_match(name, ctx.special_names):
                 ctx.add_ignored(sub, "special")
                 _collect_ignored_videos(sub, ctx, entries=ctx.entries(sub))
                 continue

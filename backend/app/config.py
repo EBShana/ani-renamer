@@ -25,6 +25,9 @@ CONFIG_VERSION = 4
 # 默认（选项 A）整个目录跟着作品搬走，目录名和内部结构不变，视频/字幕不改名。
 # 旧的 v3 默认值（没有 EXTRA）只用于识别“用户没改过”，升级时自动补上 EXTRA。
 OLD_SPECIAL_DIR_DEFAULT = "SPs,Specials,特典,映像特典,CDs,Scans,Bonus,Extras,Menu,PV,CM,Preview,Trailer"
+PREV_SPECIAL_DIR_DEFAULT = (
+    "SPs,Specials,特典,映像特典,CDs,Scans,Bonus,Extras,Menu,PV,CM,Preview,Trailer,EXTRA"
+)
 NEW_SPECIAL_DIR_DEFAULT = DEFAULT_SPECIAL_DIR_NAMES
 
 _lock = threading.RLock()
@@ -601,7 +604,10 @@ def load_settings() -> dict[str, Any]:
         if changed:
             values[key] = fixed
     # 只升级“完全没改过”的旧默认值：用户自己改过的列表保持原样。
-    if str(values.get("parse.special_dir_names") or "").strip() == OLD_SPECIAL_DIR_DEFAULT:
+    if str(values.get("parse.special_dir_names") or "").strip() in (
+        OLD_SPECIAL_DIR_DEFAULT,
+        PREV_SPECIAL_DIR_DEFAULT,
+    ):
         values["parse.special_dir_names"] = NEW_SPECIAL_DIR_DEFAULT
     if stored_version < 4 and values.get("providers.ai_special_enabled") is False:
         # v3 及更早的「AI 特典识别」只是占位开关、从未生效，升级后默认打开（仍只手动触发）

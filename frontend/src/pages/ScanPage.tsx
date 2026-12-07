@@ -4,14 +4,11 @@ import {
   Button,
   Card,
   Checkbox,
-  Col,
   Collapse,
-  Divider,
   Empty,
   Input,
   List,
   Modal,
-  Row,
   Select,
   Space,
   Table,
@@ -41,7 +38,6 @@ import type {
   MatchGroup,
   MergeInfo,
   NamingPreset,
-  ParsedFile,
   QueueEntry,
   QueueView,
   RescanCheck,
@@ -53,7 +49,7 @@ import ListFilterBar, { EMPTY_FILTER, entryMatches, type ListFilterValue } from 
 import PresetBar from "../components/PresetBar";
 import PageSections from "../components/SectionNav";
 
-const { Text, Title } = Typography;
+const { Text } = Typography;
 
 const KIND_META: Record<string, { label: string; color: string }> = {
   episode: { label: "剧集", color: "blue" },
@@ -792,87 +788,80 @@ export default function ScanPage({
               }
             />
           )}
-          <Row gutter={16} className="stat-row" style={{ marginBottom: 8 }}>
-            <Col span={6}>
-              <Text type="secondary">文件总数</Text>
-              <div style={{ fontSize: 20, fontWeight: 600 }}>{scan.stats.total}</div>
-            </Col>
-            <Col span={6}>
-              <Text type="secondary">视频</Text>
-              <div style={{ fontSize: 20, fontWeight: 600 }}>{scan.stats.video}</div>
-            </Col>
-            <Col span={6}>
-              <Text type="secondary">字幕</Text>
-              <div style={{ fontSize: 20, fontWeight: 600 }}>{scan.stats.subtitle}</div>
-            </Col>
-            <Col span={6}>
-              <Text type="secondary">音频 / 图片 / 压缩包</Text>
-              <div style={{ fontSize: 20, fontWeight: 600 }}>
+          <div className="ani-stat-grid">
+            <div className="ani-stat-tile">
+              <span className="ani-stat-label">文件总数</span>
+              <span className="ani-stat-value">{scan.stats.total}</span>
+            </div>
+            <div className="ani-stat-tile">
+              <span className="ani-stat-label">视频</span>
+              <span className="ani-stat-value">{scan.stats.video}</span>
+            </div>
+            <div className="ani-stat-tile">
+              <span className="ani-stat-label">字幕</span>
+              <span className="ani-stat-value">{scan.stats.subtitle}</span>
+            </div>
+            <div className="ani-stat-tile">
+              <span className="ani-stat-label">音频 / 图 / 压缩包</span>
+              <span className="ani-stat-value">
                 {scan.stats.audio + scan.stats.image + scan.stats.archive + scan.stats.other}
-              </div>
-            </Col>
-          </Row>
-          <Row gutter={16} className="stat-row">
-            <Col span={6}>
-              <Text type="secondary">剧集</Text>
-              <div style={{ fontSize: 20, fontWeight: 600 }}>{scan.stats.episode}</div>
-            </Col>
-            <Col span={6}>
-              <Text type="secondary">特典</Text>
-              <div style={{ fontSize: 20, fontWeight: 600 }}>{scan.stats.special}</div>
-            </Col>
-            <Col span={6}>
-              <Text type="secondary">剧场版</Text>
-              <div style={{ fontSize: 20, fontWeight: 600 }}>{scan.stats.movie}</div>
-            </Col>
-            <Col span={6}>
-              <Text type="secondary">未识别</Text>
-              <div style={{ fontSize: 20, fontWeight: 600, color: scan.stats.unknown ? "#d97706" : undefined }}>
+              </span>
+            </div>
+            <div className="ani-stat-tile">
+              <span className="ani-stat-label">剧集</span>
+              <span className="ani-stat-value">{scan.stats.episode}</span>
+            </div>
+            <div className="ani-stat-tile">
+              <span className="ani-stat-label">特典</span>
+              <span className="ani-stat-value">{scan.stats.special}</span>
+            </div>
+            <div className="ani-stat-tile">
+              <span className="ani-stat-label">剧场版</span>
+              <span className="ani-stat-value">{scan.stats.movie}</span>
+            </div>
+            <div className="ani-stat-tile">
+              <span className="ani-stat-label">未识别</span>
+              <span className={`ani-stat-value${scan.stats.unknown ? " is-warn" : ""}`}>
                 {scan.stats.unknown}
-              </div>
-            </Col>
-          </Row>
-          <Divider />
-          <Space direction="vertical" size={8} style={{ width: "100%" }}>
-            <Space wrap>
+              </span>
+            </div>
+          </div>
+          <Space wrap style={{ marginBottom: 12 }}>
+            <Tooltip title="只检查文件还在不在；文件缺失或需要发现新文件时用「完整重扫」">
               <Button loading={checking} onClick={runRecheck}>
                 核对当前清单（轻量）
               </Button>
+            </Tooltip>
+            <Tooltip title="重新遍历目录组，并把清单回到扫描页">
               <Button loading={fullRescanning} onClick={runFullRescan}>
                 完整重扫
               </Button>
-              <Tooltip
-                title={
-                  !aiStatus
-                    ? "AI 状态加载中"
-                    : !aiStatus.configured
-                      ? aiStatus.message
-                      : unassignedCount === 0
-                        ? "没有需要 AI 判断的未归属文件"
-                        : "把未归属文件按目录打包一次发给 AI，只返回建议"
-                }
+            </Tooltip>
+            <Tooltip
+              title={
+                !aiStatus
+                  ? "AI 状态加载中"
+                  : !aiStatus.configured
+                    ? aiStatus.message
+                    : unassignedCount === 0
+                      ? "没有需要 AI 判断的未归属文件"
+                      : "把未归属文件按目录打包一次发给 AI，只返回建议，确认后才生效"
+              }
+            >
+              <Button
+                loading={aiLoading}
+                disabled={!aiStatus?.configured || unassignedCount === 0}
+                onClick={runAiIdentify}
               >
-                <Button
-                  loading={aiLoading}
-                  disabled={!aiStatus?.configured || unassignedCount === 0}
-                  onClick={runAiIdentify}
-                >
-                  AI 辅助识别{unassignedCount > 0 ? `（未归属 ${unassignedCount}）` : ""}
-                </Button>
-              </Tooltip>
-              {lastCheck && (
-                <Text type="secondary">
-                  上次核对：还在 {lastCheck.ok} 个 · 已移动 {lastCheck.moved} 个 · 缺失{" "}
-                  {lastCheck.missing} 个 · 清单完成 {lastCheck.entries_done} 项
-                </Text>
-              )}
-            </Space>
-            <Text type="secondary" style={{ fontSize: 12 }}>
-              执行成功完成后默认不会自动重扫；失败、文件夹合并 / 覆盖、取消后会自动核对一次。
-              「核对当前清单」只检查文件还在不在；文件缺失或需要发现新文件时用「完整重扫」，
-              完整重扫会把清单重新回到扫描页。AI 辅助只给建议，确认后才生效，
-              只发送文件名和目录名，不发送文件内容。
-            </Text>
+                AI 辅助识别{unassignedCount > 0 ? `（未归属 ${unassignedCount}）` : ""}
+              </Button>
+            </Tooltip>
+            {lastCheck && (
+              <Text type="secondary" style={{ fontSize: 12 }}>
+                上次核对：还在 {lastCheck.ok} · 已移动 {lastCheck.moved} · 缺失{" "}
+                {lastCheck.missing} · 完成 {lastCheck.entries_done}
+              </Text>
+            )}
           </Space>
           {(scan.ignored_dirs?.length ?? 0) > 0 && (
             <Alert

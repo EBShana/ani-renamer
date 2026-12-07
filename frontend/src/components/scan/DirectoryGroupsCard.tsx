@@ -22,7 +22,7 @@ import {
 import { api } from "../../api";
 import type { DirectoryGroup } from "../../types";
 
-const { Text, Title } = Typography;
+const { Text } = Typography;
 
 interface Props {
   groups: DirectoryGroup[];
@@ -113,21 +113,36 @@ export default function DirectoryGroupsCard({
 
   return (
     <>
-      <Card id="sec-groups" data-section>
-        <Title level={5} style={{ marginTop: 0 }}>
-          1. 选择目录组（源目录 → 目标目录）
-        </Title>
-        <Text type="secondary">
-          每个目录组是一对“从哪里扫描 + 输出到哪里”。多个组之间必须相互独立（不能嵌套或重叠），
-          组内可以自由移动，禁止跨组移动。媒体根目录：
-          <span className="mono">{mediaRoot || "-"}</span>
+      <Card
+        id="sec-groups"
+        data-section
+        size="small"
+        title="1. 选择目录组（源目录 → 目标目录）"
+        extra={
+          <Space size={8} wrap>
+            <Text type="secondary" style={{ fontSize: 12 }}>
+              根目录：<span className="mono">{mediaRoot || "-"}</span>
+            </Text>
+            <Button
+              size="small"
+              icon={<PlusOutlined />}
+              disabled={groupsLocked}
+              onClick={() => openGroup()}
+            >
+              添加目录组
+            </Button>
+          </Space>
+        }
+      >
+        <Text type="secondary" style={{ fontSize: 12 }}>
+          每个目录组定义一对「从哪里扫描 + 输出到哪里」；组间互相独立、不能嵌套或重叠，禁止跨组移动。
         </Text>
-        {loadError && <Alert type="error" showIcon message={loadError} style={{ marginTop: 12 }} />}
+        {loadError && <Alert type="error" showIcon message={loadError} style={{ marginTop: 10 }} />}
         {groupsLocked && (
           <Alert
             type="info"
             showIcon
-            style={{ marginTop: 12 }}
+            style={{ marginTop: 10 }}
             message="执行任务进行中，目录组暂时锁定"
             description="有任务正在执行或已暂停，完成后才能增删改目录组，避免组快照和实际文件对不上。"
           />
@@ -136,7 +151,7 @@ export default function DirectoryGroupsCard({
           <Alert
             type="warning"
             showIcon
-            style={{ marginTop: 12 }}
+            style={{ marginTop: 10 }}
             message="现有目录组存在问题，个别组扫描会失败"
             description={
               <Space direction="vertical" size={2}>
@@ -152,14 +167,14 @@ export default function DirectoryGroupsCard({
         <Table
           rowKey="id"
           size="small"
-          style={{ marginTop: 12 }}
+          style={{ marginTop: 10 }}
           pagination={false}
           locale={{ emptyText: "还没有目录组，点右上角「添加目录组」" }}
           dataSource={groups}
           columns={[
             {
               title: "扫描",
-              width: 72,
+              width: 64,
               render: (_, record) => (
                 <Checkbox
                   checked={selected.includes(record.id)}
@@ -186,7 +201,7 @@ export default function DirectoryGroupsCard({
             },
             {
               title: "操作",
-              width: 150,
+              width: 140,
               render: (_, record) => (
                 <Space size={4}>
                   <Button
@@ -211,14 +226,6 @@ export default function DirectoryGroupsCard({
               ),
             },
           ]}
-          footer={() => (
-            <Space>
-              <Button icon={<PlusOutlined />} disabled={groupsLocked} onClick={() => openGroup()}>
-                添加目录组
-              </Button>
-              {groupsLocked && <Text type="secondary">执行任务进行中，暂不能修改目录组</Text>}
-            </Space>
-          )}
         />
         <div>{actions}</div>
       </Card>

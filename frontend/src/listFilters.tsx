@@ -1,9 +1,7 @@
-import { Input, Select, Space, Typography } from "antd";
+import { Input, Select } from "antd";
 import { SearchOutlined } from "@ant-design/icons";
 import type { ReactNode } from "react";
 import type { QueueEntry, ParsedFile } from "./types";
-
-const { Text } = Typography;
 
 export type EntryStatus =
   | "unidentified"
@@ -123,12 +121,12 @@ export default function ListFilterBar({
 }: Props) {
   const patch = (partial: Partial<ListFilterValue>) => onChange({ ...value, ...partial });
   return (
-    <Space wrap style={{ marginBottom: 12 }}>
+    <div className="ani-filter-bar">
       {leading}
       <Input
         prefix={<SearchOutlined />}
         placeholder="按作品名 / 文件名搜索"
-        style={{ width: 260 }}
+        style={{ flex: "1 1 220px", minWidth: 180, maxWidth: 340 }}
         value={value.keyword}
         onChange={(event) => patch({ keyword: event.target.value })}
         allowClear
@@ -137,7 +135,7 @@ export default function ListFilterBar({
         mode="multiple"
         allowClear
         placeholder="状态"
-        style={{ minWidth: 170 }}
+        style={{ minWidth: 150, maxWidth: 260 }}
         value={value.statuses}
         onChange={(statuses) => patch({ statuses })}
         options={STATUS_OPTIONS}
@@ -147,7 +145,7 @@ export default function ListFilterBar({
         mode="multiple"
         allowClear
         placeholder="类型"
-        style={{ minWidth: 150 }}
+        style={{ minWidth: 136, maxWidth: 220 }}
         value={value.types}
         onChange={(types) => patch({ types })}
         options={TYPE_OPTIONS}
@@ -158,7 +156,7 @@ export default function ListFilterBar({
           mode="multiple"
           allowClear
           placeholder="目录组"
-          style={{ minWidth: 160 }}
+          style={{ minWidth: 146, maxWidth: 240 }}
           value={value.groupIds}
           onChange={(groupIds) => patch({ groupIds })}
           options={groupOptions}
@@ -166,7 +164,7 @@ export default function ListFilterBar({
         />
       )}
       <Select
-        style={{ width: 130 }}
+        style={{ width: 118 }}
         value={value.selection}
         onChange={(selection) => patch({ selection })}
         options={[
@@ -175,10 +173,10 @@ export default function ListFilterBar({
           { value: "unselected", label: "只看未选" },
         ]}
       />
-      <Text type="secondary">
-        筛选结果 {totalCount} 项 · 已选（筛选后）{selectedCount}
-      </Text>
       {extra}
-    </Space>
+      <span className="ani-filter-summary">
+        筛选 {totalCount} 项 · 已选 {selectedCount}
+      </span>
+    </div>
   );
 }

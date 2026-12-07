@@ -1,3 +1,4 @@
+import type { CSSProperties } from "react";
 import { Checkbox, Collapse, Divider, Input, InputNumber, Select, Space, Typography } from "antd";
 
 const { Text } = Typography;
@@ -7,31 +8,48 @@ interface Props {
   onUpdateConfig: (patch: Record<string, unknown>) => void;
 }
 
+const rowStyle: CSSProperties = {
+  display: "flex",
+  alignItems: "center",
+  justifyContent: "space-between",
+  gap: 10,
+  flexWrap: "wrap",
+};
+
+const labelStyle: CSSProperties = {
+  minWidth: 136,
+  flex: "0 0 auto",
+  fontSize: 13,
+};
+
+const controlStyle: CSSProperties = {
+  flex: "1 1 190px",
+  maxWidth: 280,
+};
+
 /** 命名与目录摆放选项（随命名预设保存）。 */
 export default function NamingOptionsPanel({ configValues, onUpdateConfig }: Props) {
   return (
     <>
-      <Divider style={{ margin: "16px 0 4px" }}>
+      <Divider style={{ margin: "12px 0 8px" }}>
         <Text type="secondary" style={{ fontSize: 12 }}>
           命名选项（随命名预设保存）
         </Text>
       </Divider>
       <Space direction="vertical" size={10} style={{ width: "100%" }}>
-        <Space wrap>
-          <Text type="secondary" style={{ width: 170 }}>
-            特典目录叫什么（Season 00）
+        <div style={rowStyle}>
+          <Text type="secondary" style={labelStyle}>
+            特典目录名
           </Text>
           <Input
             key={`specials-${String(configValues["naming.specials_dir"])}`}
-            style={{ width: 220 }}
+            style={controlStyle}
+            placeholder="默认 Season 00"
             defaultValue={String(configValues["naming.specials_dir"] ?? "Season 00")}
             onBlur={(event) => onUpdateConfig({ "naming.specials_dir": event.target.value })}
             onPressEnter={(event) => (event.target as HTMLInputElement).blur()}
           />
-          <Text type="secondary" style={{ fontSize: 12 }}>
-            默认 Season 00，主流媒体库推荐
-          </Text>
-        </Space>
+        </div>
         <Checkbox
           checked={Boolean(configValues["naming.preserve_structure"])}
           onChange={(event) =>
@@ -40,12 +58,12 @@ export default function NamingOptionsPanel({ configValues, onUpdateConfig }: Pro
         >
           保留原目录结构（只重命名文件，不生成作品和季目录）
         </Checkbox>
-        <Space wrap>
-          <Text type="secondary" style={{ width: 170 }}>
+        <div style={rowStyle}>
+          <Text type="secondary" style={labelStyle}>
             电影目录布局
           </Text>
           <Select
-            style={{ width: 220 }}
+            style={controlStyle}
             value={String(configValues["naming.movie_layout"] ?? "folder")}
             onChange={(value) => onUpdateConfig({ "naming.movie_layout": value })}
             options={[
@@ -53,13 +71,13 @@ export default function NamingOptionsPanel({ configValues, onUpdateConfig }: Pro
               { value: "special", label: "放进特典季目录" },
             ]}
           />
-        </Space>
-        <Space wrap>
-          <Text type="secondary" style={{ width: 170 }}>
-            特典视频
+        </div>
+        <div style={rowStyle}>
+          <Text type="secondary" style={labelStyle}>
+            特典视频处理
           </Text>
           <Select
-            style={{ width: 360 }}
+            style={controlStyle}
             value={String(configValues["execution.special_video_policy"] ?? "root")}
             onChange={(value) => onUpdateConfig({ "execution.special_video_policy": value })}
             options={[
@@ -67,7 +85,7 @@ export default function NamingOptionsPanel({ configValues, onUpdateConfig }: Pro
               { value: "season", label: "进 Season 00 按特典模板改名" },
             ]}
           />
-        </Space>
+        </div>
 
         <Collapse
           ghost
@@ -75,15 +93,15 @@ export default function NamingOptionsPanel({ configValues, onUpdateConfig }: Pro
           items={[
             {
               key: "more-naming",
-              label: <Text type="secondary">更多命名选项 ▾</Text>,
+              label: <Text type="secondary">更多命名选项</Text>,
               children: (
-                <Space direction="vertical" size={8} style={{ width: "100%" }}>
-                  <Space wrap>
-                    <Text type="secondary" style={{ width: 170 }}>
+                <Space direction="vertical" size={10} style={{ width: "100%" }}>
+                  <div style={rowStyle}>
+                    <Text type="secondary" style={labelStyle}>
                       字幕处理方式
                     </Text>
                     <Select
-                      style={{ width: 220 }}
+                      style={controlStyle}
                       value={String(configValues["naming.subtitle_mode"] ?? "follow")}
                       onChange={(value) => onUpdateConfig({ "naming.subtitle_mode": value })}
                       options={[
@@ -91,26 +109,28 @@ export default function NamingOptionsPanel({ configValues, onUpdateConfig }: Pro
                         { value: "keep", label: "保持原字幕文件名" },
                       ]}
                     />
-                  </Space>
-                  <Space wrap>
-                    <Text type="secondary" style={{ width: 170 }}>
+                  </div>
+                  <div style={rowStyle}>
+                    <Text type="secondary" style={labelStyle}>
                       自动补全扩展名
                     </Text>
                     <Checkbox
+                      style={{ flex: "1 1 190px", maxWidth: 280 }}
                       checked={Boolean(configValues["naming.auto_append_ext"])}
                       onChange={(event) =>
                         onUpdateConfig({ "naming.auto_append_ext": event.target.checked })
                       }
                     >
-                      模板没写 {"{ext}"} 时自动补上原扩展名
+                      没写 {"{ext}"} 时自动补扩展名
                     </Checkbox>
-                  </Space>
-                  <Space wrap>
-                    <Text type="secondary" style={{ width: 170 }}>
+                  </div>
+                  <div style={rowStyle}>
+                    <Text type="secondary" style={labelStyle}>
                       文件名最大字节数
                     </Text>
                     <InputNumber
                       key={`bytes-${String(configValues["naming.max_filename_bytes"])}`}
+                      style={controlStyle}
                       min={32}
                       max={255}
                       defaultValue={Number(configValues["naming.max_filename_bytes"] ?? 240)}
@@ -121,31 +141,29 @@ export default function NamingOptionsPanel({ configValues, onUpdateConfig }: Pro
                         }
                       }}
                     />
-                  </Space>
-                  <Space wrap>
-                    <Text type="secondary" style={{ width: 170 }}>
+                  </div>
+                  <div style={rowStyle}>
+                    <Text type="secondary" style={labelStyle}>
                       强制移除字符
                     </Text>
                     <Input
                       key={`forbidden-${String(configValues["naming.forbidden_chars"])}`}
-                      style={{ width: 260 }}
+                      style={controlStyle}
+                      placeholder='默认 <>:"/\|?*'
                       defaultValue={String(configValues["naming.forbidden_chars"] ?? "")}
                       onBlur={(event) =>
                         onUpdateConfig({ "naming.forbidden_chars": event.target.value })
                       }
                       onPressEnter={(event) => (event.target as HTMLInputElement).blur()}
                     />
-                    <Text type="secondary" style={{ fontSize: 12 }}>
-                      默认 &lt;&gt;:&quot;/\\|?*
-                    </Text>
-                  </Space>
-                  <Space wrap>
-                    <Text type="secondary" style={{ width: 170 }}>
-                      撞名素材文件夹命名格式
+                  </div>
+                  <div style={rowStyle}>
+                    <Text type="secondary" style={labelStyle}>
+                      撞名素材夹格式
                     </Text>
                     <Input
                       key={`suffix-${String(configValues["naming.special_folder_suffix"])}`}
-                      style={{ width: 260 }}
+                      style={controlStyle}
                       defaultValue={String(
                         configValues["naming.special_folder_suffix"] ?? "{name} {source_season}",
                       )}
@@ -154,13 +172,14 @@ export default function NamingOptionsPanel({ configValues, onUpdateConfig }: Pro
                       }
                       onPressEnter={(event) => (event.target as HTMLInputElement).blur()}
                     />
-                  </Space>
-                  <Space wrap>
-                    <Text type="secondary" style={{ width: 170 }}>
+                  </div>
+                  <div style={rowStyle}>
+                    <Text type="secondary" style={labelStyle}>
                       默认季号
                     </Text>
                     <InputNumber
                       key={`season-${String(configValues["parse.default_season"])}`}
+                      style={controlStyle}
                       min={0}
                       max={99}
                       defaultValue={Number(configValues["parse.default_season"] ?? 1)}
@@ -171,29 +190,27 @@ export default function NamingOptionsPanel({ configValues, onUpdateConfig }: Pro
                         }
                       }}
                     />
-                    <Text type="secondary" style={{ fontSize: 12 }}>
-                      认不出季信息时用这个
-                    </Text>
-                  </Space>
-                  <Space wrap>
-                    <Text type="secondary" style={{ width: 170 }}>
+                  </div>
+                  <div style={rowStyle}>
+                    <Text type="secondary" style={labelStyle}>
                       特典归入第 0 季
                     </Text>
                     <Checkbox
+                      style={{ flex: "1 1 190px", maxWidth: 280 }}
                       checked={Boolean(configValues["parse.special_season_zero"])}
                       onChange={(event) =>
                         onUpdateConfig({ "parse.special_season_zero": event.target.checked })
                       }
                     >
-                      特典按 Season 0 处理，便于媒体库识别
+                      按 Season 0 处理（媒体库推荐）
                     </Checkbox>
-                  </Space>
-                  <Space wrap>
-                    <Text type="secondary" style={{ width: 170 }}>
+                  </div>
+                  <div style={rowStyle}>
+                    <Text type="secondary" style={labelStyle}>
                       OVA 处理方式
                     </Text>
                     <Select
-                      style={{ width: 260 }}
+                      style={controlStyle}
                       value={String(configValues["parse.ova_policy"] ?? "move")}
                       onChange={(value) => onUpdateConfig({ "parse.ova_policy": value })}
                       options={[
@@ -201,13 +218,13 @@ export default function NamingOptionsPanel({ configValues, onUpdateConfig }: Pro
                         { value: "ignore", label: "原地跳过并写忽略标记" },
                       ]}
                     />
-                  </Space>
-                  <Space wrap>
-                    <Text type="secondary" style={{ width: 170 }}>
-                      多季同名素材文件夹
+                  </div>
+                  <div style={rowStyle}>
+                    <Text type="secondary" style={labelStyle}>
+                      多季同名素材夹
                     </Text>
                     <Select
-                      style={{ width: 260 }}
+                      style={controlStyle}
                       value={String(
                         configValues["execution.special_folder_conflict"] ?? "season",
                       )}
@@ -219,7 +236,7 @@ export default function NamingOptionsPanel({ configValues, onUpdateConfig }: Pro
                         { value: "merge", label: "合并进同一个文件夹" },
                       ]}
                     />
-                  </Space>
+                  </div>
                 </Space>
               ),
             },
@@ -234,8 +251,7 @@ export default function NamingOptionsPanel({ configValues, onUpdateConfig }: Pro
               )}）`}
         </Text>
         <Text type="secondary" style={{ fontSize: 12 }}>
-          这里的改动会立刻生效；点上方「保存」后会连同当前值写回这份命名预设，
-          「和预设一致 / 已修改」只算模板和这些命名选项，不算工作流设置。
+          改动实时生效；点上方「保存」可连同模板写入当前命名预设。
         </Text>
       </Space>
     </>

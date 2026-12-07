@@ -3,13 +3,11 @@ import {
   Alert,
   Button,
   Card,
-  Col,
   Empty,
   Input,
   InputNumber,
   List,
   Modal,
-  Row,
   Segmented,
   Select,
   Space,
@@ -1066,60 +1064,64 @@ export default function MatchPage({
           }
         />
       )}
-      <Card id="sec-match" data-section>
-        <Row gutter={16} align="middle">
-          <Col flex="auto">
-            <Title level={5} style={{ marginTop: 0 }}>
+      <Card id="sec-match" data-section size="small">
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 12,
+            flexWrap: "wrap",
+          }}
+        >
+          <Space size={8} wrap align="center">
+            <Title level={5} style={{ margin: 0 }}>
               2. 匹配作品（可选）
             </Title>
-            <Text type="secondary">
-              点「一键自动匹配」会逐个搜索 TMDB：唯一确定的作品自动套用，多个相似结果直接在下拉框里选，搜不到再手动搜索。
-              开启 AI 辅助后，本地搜不到会换关键词重试、多个候选分不清会让 AI 只从候选里挑编号；作品名始终取 TMDB 返回值，
-              并标出名称来源，可在「操作」列手动改名覆盖。
-              未被识别的文件会留在下方「未归属区」，归属确认前不能执行。
+            <Tag>{groups.length} 个作品</Tag>
+            <Tag color="green">已匹配 {groups.filter((item) => item.match).length}</Tag>
+            {overview && overview.summary.suspected + overview.summary.unassigned > 0 && (
+              <Tag color="gold">
+                未归属 {overview.summary.suspected + overview.summary.unassigned} 项
+              </Tag>
+            )}
+            <Text type="secondary" style={{ fontSize: 12 }}>
+              已选 {filteredSelected}/{filteredGroups.length}（总已选 {checkedWorks.length}）
             </Text>
-          </Col>
-          <Col>
-            <Space wrap>
-              <Text type="secondary">
-                {groups.length} 个作品 · 已匹配 {groups.filter((item) => item.match).length} 个
-                {overview
-                  ? ` · 未归属 ${overview.summary.suspected + overview.summary.unassigned} 项`
-                  : ""}
-              </Text>
+          </Space>
+          <Space size={8} wrap>
+            <Button
+              type="primary"
+              icon={<ThunderboltOutlined />}
+              loading={autoLoading}
+              disabled={scan.is_sample}
+              onClick={runAuto}
+            >
+              一键自动匹配 TMDB
+            </Button>
+            <Tooltip
+              title={
+                !aiStatus
+                  ? "AI 状态加载中"
+                  : !aiStatus.configured
+                    ? aiStatus.message
+                    : "一次把本页作品的标题、年份和文件名发给 AI，只返回搜索关键词建议"
+              }
+            >
               <Button
-                icon={<ThunderboltOutlined />}
-                loading={autoLoading}
-                disabled={scan.is_sample}
-                onClick={runAuto}
+                icon={<RobotOutlined />}
+                loading={aiMatchLoading}
+                disabled={scan.is_sample || !aiStatus?.configured}
+                onClick={runAiMatch}
               >
-                一键自动匹配 TMDB
+                AI 辅助匹配
               </Button>
-              <Tooltip
-                title={
-                  !aiStatus
-                    ? "AI 状态加载中"
-                    : !aiStatus.configured
-                      ? aiStatus.message
-                      : "一次把本页作品的标题、年份和文件名发给 AI，只返回搜索关键词建议"
-                }
-              >
-                <Button
-                  icon={<RobotOutlined />}
-                  loading={aiMatchLoading}
-                  disabled={scan.is_sample || !aiStatus?.configured}
-                  onClick={runAiMatch}
-                >
-                  AI 辅助匹配
-                </Button>
-              </Tooltip>
-              <Text type="secondary">
-                已选（筛选后）{filteredSelected} 个作品 · 筛选结果 {filteredGroups.length} 个 / 总已选{" "}
-                {checkedWorks.length}
-              </Text>
-            </Space>
-          </Col>
-        </Row>
+            </Tooltip>
+          </Space>
+        </div>
+        <Text type="secondary" style={{ display: "block", marginTop: 6, fontSize: 12 }}>
+          点「一键自动匹配 TMDB」自动搜索并套用唯一确定的作品，多候选在下拉框选择；开启 AI 后会自动协助重试与挑选。未归属文件需先在下方确认归属。
+        </Text>
       </Card>
 
       {scan.is_sample && (

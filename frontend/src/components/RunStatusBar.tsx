@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Badge, Button, Drawer, Space, Tag, Typography, theme } from "antd";
+import { Badge, Button, Drawer, Space, Tag, Tooltip, Typography, theme } from "antd";
 import { api } from "../api";
 import type { PendingItem, RunStatus } from "../types";
 
@@ -30,7 +30,7 @@ function statusSignature(status: RunStatus | null): string {
   });
 }
 
-/** 顶部“本次运行”状态条与“待人工处理”抽屉，独立轮询，避免每 10 秒带动整个页面重渲染。 */
+/** 顶栏右侧紧凑的“本次运行”状态胶囊 + “待人工处理”抽屉，独立轮询不带动整页重绘。 */
 export default function RunStatusBar({
   ready,
   scanId,
@@ -107,38 +107,41 @@ export default function RunStatusBar({
 
   return (
     <>
-      <div
-        style={{
-          display: "flex",
-          alignItems: "center",
-          flexWrap: "wrap",
-          gap: 12,
-          padding: "8px 12px",
-          marginBottom: 12,
-          background: token.colorFillQuaternary,
-          border: `1px solid ${token.colorBorderSecondary}`,
-          borderRadius: 8,
-        }}
-      >
-        <Text strong>本次运行</Text>
-        <Tag color="geekblue">{runStatus.run.stage_label}</Tag>
-        <Text type="secondary" style={{ fontSize: 12 }}>
-          上次停在这里，关掉页面再回来也能接着走
-        </Text>
-        <Button size="small" onClick={() => onNavigate(stagePage(runStatus.run?.stage))}>
+      <div className="ani-run-pill">
+        <Tooltip title="本次运行上次停在这里，关掉页面再回来也能接着走">
+          <Space size={6}>
+            <Text type="secondary" style={{ fontSize: 12 }}>
+              运行中
+            </Text>
+            <Tag color="geekblue" style={{ marginInlineEnd: 0 }}>
+              {runStatus.run.stage_label}
+            </Tag>
+          </Space>
+        </Tooltip>
+        {runStatus.locked && (
+          <Tag color="orange" style={{ marginInlineEnd: 0 }}>
+            正在推进
+          </Tag>
+        )}
+        <Button
+          size="small"
+          type="text"
+          style={{ paddingInline: 6, height: 24, fontSize: 12 }}
+          onClick={() => onNavigate(stagePage(runStatus.run?.stage))}
+        >
           继续
         </Button>
-        <Badge count={runStatus.pending.open} size="small" offset={[6, -2]}>
-          <Button size="small" onClick={() => void openPending()}>
-            待人工处理
+        <Badge count={runStatus.pending.open} size="small" offset={[-2, 2]}>
+          <Button
+            size="small"
+            type={runStatus.pending.blocking > 0 ? "primary" : "default"}
+            danger={runStatus.pending.blocking > 0}
+            style={{ height: 24, fontSize: 12, borderRadius: 999 }}
+            onClick={() => void openPending()}
+          >
+            待处理
           </Button>
         </Badge>
-        {runStatus.locked && <Tag color="orange">正在推进</Tag>}
-        {runStatus.pending.blocking > 0 && (
-          <Text type="danger" style={{ fontSize: 12 }}>
-            有 {runStatus.pending.blocking} 条会挡住下一步
-          </Text>
-        )}
       </div>
       <Drawer
         title={`待人工处理（${runStatus.pending.open ?? 0}）`}
@@ -155,8 +158,9 @@ export default function RunStatusBar({
                 key={item.id}
                 style={{
                   border: `1px solid ${token.colorBorderSecondary}`,
-                  borderRadius: 6,
-                  padding: 10,
+                  borderRadius: 10,
+                  padding: 12,
+                  background: "var(--ani-subtle)",
                 }}
               >
                 <Space wrap size={6}>
@@ -165,15 +169,15 @@ export default function RunStatusBar({
                     {item.blocking ? "会挡住下一步" : "不影响继续"}
                   </Tag>
                 </Space>
-                <div style={{ fontWeight: 600, marginTop: 4, wordBreak: "break-all" }}>
+                <div style={{ fontWeight: 600, marginTop: 6, wordBreak: "break-all" }}>
                   {item.title || item.ref_id}
                 </div>
-                <div style={{ color: token.colorTextSecondary, fontSize: 12, marginTop: 2 }}>
+                <div style={{ color: token.colorTextSecondary, fontSize: 12, marginTop: 3 }}>
                   {item.reason}
                 </div>
                 <div
                   style={{
-                    marginTop: 6,
+                    marginTop: 8,
                     display: "flex",
                     alignItems: "center",
                     justifyContent: "space-between",

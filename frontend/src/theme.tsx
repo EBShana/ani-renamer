@@ -63,33 +63,87 @@ export function ThemeRoot({ children }: { children: ReactNode }) {
     }
   };
 
-  const themeConfig = useMemo(
-    () => ({
-      algorithm: resolved === "dark" ? antdTheme.darkAlgorithm : antdTheme.defaultAlgorithm,
+  const themeConfig = useMemo(() => {
+    const isDark = resolved === "dark";
+    return {
+      algorithm: isDark ? antdTheme.darkAlgorithm : antdTheme.defaultAlgorithm,
       token: {
         borderRadius: 8,
-        colorPrimary: resolved === "dark" ? "#ff8a2b" : "#1677ff",
-        colorInfo: resolved === "dark" ? "#ff8a2b" : "#1677ff",
-        ...(resolved === "dark"
+        borderRadiusLG: 12,
+        borderRadiusSM: 6,
+        fontSize: 13,
+        colorPrimary: isDark ? "#6366f1" : "#4f46e5",
+        colorInfo: isDark ? "#6366f1" : "#4f46e5",
+        colorSuccess: isDark ? "#34d399" : "#10b981",
+        colorWarning: isDark ? "#fbbf24" : "#f59e0b",
+        colorError: isDark ? "#f87171" : "#ef4444",
+        fontFamily:
+          '"Inter", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+        ...(isDark
           ? {
-              colorBgBase: "#16171b",
-              colorBgLayout: "#0e0f11",
-              colorBgContainer: "#1c1d21",
-              colorBgElevated: "#232429",
-              colorBorder: "#3a3c43",
-              colorBorderSecondary: "#2a2c31",
-              colorText: "#e8e8ea",
-              colorTextSecondary: "#a9abb1",
-              colorTextTertiary: "#85878f",
-              colorSplit: "#2a2c31",
+              colorBgBase: "#0b0e14",
+              colorBgLayout: "#0b0e14",
+              colorBgContainer: "#131722",
+              colorBgElevated: "#1a2030",
+              colorFillAlter: "#171c29",
+              colorFillQuaternary: "#171c29",
+              colorBorder: "#2a3145",
+              colorBorderSecondary: "#1f2536",
+              colorText: "#f1f5f9",
+              colorTextSecondary: "#94a3b8",
+              colorTextTertiary: "#64748b",
+              colorSplit: "#1f2536",
             }
           : {
-              colorBgLayout: "#f5f6f8",
+              colorBgLayout: "#f4f6fa",
+              colorBgContainer: "#ffffff",
+              colorBgElevated: "#ffffff",
+              colorFillAlter: "#f8fafc",
+              colorFillQuaternary: "#f8fafc",
+              colorBorder: "#d7deea",
+              colorBorderSecondary: "#e6ebf3",
+              colorText: "#0f172a",
+              colorTextSecondary: "#475569",
+              colorTextTertiary: "#94a3b8",
+              colorSplit: "#e6ebf3",
             }),
       },
-    }),
-    [resolved],
-  );
+      components: {
+        Card: {
+          headerHeight: 44,
+          headerHeightSM: 38,
+          headerFontSize: 14,
+          paddingLG: 16,
+          paddingSM: 12,
+        },
+        Table: {
+          headerBg: isDark ? "#171c29" : "#f8fafc",
+          headerSplitColor: "transparent",
+          cellPaddingBlockSM: 7,
+          cellPaddingInlineSM: 10,
+          rowHoverBg: isDark ? "rgba(99, 102, 241, 0.08)" : "rgba(79, 70, 229, 0.04)",
+        },
+        Button: {
+          fontWeight: 500,
+        },
+        Modal: {
+          borderRadiusLG: 14,
+          paddingContentHorizontalLG: 20,
+        },
+        Collapse: {
+          headerPadding: "8px 12px",
+          contentPadding: "10px 12px",
+        },
+        Alert: {
+          defaultPadding: "8px 12px",
+        },
+        Segmented: {
+          trackBg: isDark ? "#1a2030" : "#eef2f8",
+          itemSelectedBg: isDark ? "#262f45" : "#ffffff",
+        },
+      },
+    };
+  }, [resolved]);
 
   // 让 message / Modal.confirm 这类静态弹层也跟随当前主题
   useEffect(() => {

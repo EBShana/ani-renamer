@@ -1,6 +1,12 @@
 import { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
-import { Layout, Menu, Modal, Segmented, Space, Spin, Tag, Typography, message, theme } from "antd";
-import { EditOutlined, FolderOpenOutlined, LinkOutlined, SettingOutlined } from "@ant-design/icons";
+import { Layout, Modal, Segmented, Spin, Tag, Tooltip, message, theme } from "antd";
+import {
+  CheckCircleOutlined,
+  EditOutlined,
+  FolderOpenOutlined,
+  LinkOutlined,
+  SettingOutlined,
+} from "@ant-design/icons";
 import { api } from "./api";
 import type { NamingPreset, QueueView, ScanPayload, WorkflowPreset } from "./types";
 import { useTheme } from "./theme";
@@ -12,19 +18,18 @@ const TemplatePage = lazy(() => import("./pages/TemplatePage"));
 const SettingsPage = lazy(() => import("./pages/SettingsPage"));
 const LoginPage = lazy(() => import("./pages/LoginPage"));
 
-const { Header, Content } = Layout;
-const { Text } = Typography;
+const { Content } = Layout;
 
-const STEPS = [
-  { key: "scan", label: "扫描" },
-  { key: "match", label: "匹配作品" },
-  { key: "preview", label: "模板与预览" },
-  { key: "done", label: "已完成" },
-];
+const NAV_ITEMS = [
+  { key: "scan", stage: "scan", icon: <FolderOpenOutlined />, label: "1. 扫描" },
+  { key: "match", stage: "match", icon: <LinkOutlined />, label: "2. 匹配作品" },
+  { key: "templates", stage: "preview", icon: <EditOutlined />, label: "3. 模板与预览" },
+  { key: "settings", stage: null, icon: <SettingOutlined />, label: "设置" },
+] as const;
 
 export default function App() {
   const { token } = theme.useToken();
-  const { mode, setMode, resolved } = useTheme();
+  const { mode, setMode } = useTheme();
   const [page, setPage] = useState("scan");
   const [scan, setScan] = useState<ScanPayload | null>(null);
   const [queue, setQueue] = useState<QueueView | null>(null);
@@ -232,7 +237,7 @@ export default function App() {
   );
 
   const fallbackView = (
-    <div style={{ display: "flex", justifyContent: "center", padding: "64px 0" }}>
+    <div style={{ display: "flex", justifyContent: "center", padding: "72px 0" }}>
       <Spin tip="加载中…" />
     </div>
   );
@@ -255,84 +260,65 @@ export default function App() {
 
   return (
     <Layout style={{ minHeight: "100vh" }}>
-      <Header
-        style={{
-          display: "flex",
-          alignItems: "center",
-          gap: 24,
-          height: 64,
-          paddingInline: 24,
-          background: token.colorBgContainer,
-          borderBottom: `1px solid ${token.colorBorderSecondary}`,
-        }}
-      >
-        <div
-          style={{
-            color: token.colorText,
-            fontWeight: 600,
-            fontSize: 16,
-            whiteSpace: "nowrap",
-          }}
-        >
-          Anime Renamer
+      <header className="ani-header">
+        <div className="ani-brand">
+          <span className="ani-brand-mark" aria-hidden>
+            A
+          </span>
+          <span>Anime Renamer</span>
         </div>
-        <Menu
-          theme={resolved === "dark" ? "dark" : "light"}
-          mode="horizontal"
-          selectedKeys={[page]}
-          onClick={(info) => setPage(info.key)}
-          style={{ flex: 1, background: "transparent", minWidth: 320, borderBottom: "none" }}
-          items={[
-            { key: "scan", icon: <FolderOpenOutlined />, label: "扫描" },
-            { key: "match", icon: <LinkOutlined />, label: "匹配作品" },
-            { key: "templates", icon: <EditOutlined />, label: "模板与预览" },
-            { key: "settings", icon: <SettingOutlined />, label: "设置" },
-          ]}
-        />
-        <Segmented
-          size="small"
-          value={mode}
-          onChange={(value) => setMode(value as "system" | "light" | "dark")}
-          options={[
-            { label: "跟随系统", value: "system" },
-            { label: "浅色", value: "light" },
-            { label: "深色", value: "dark" },
-          ]}
-        />
-      </Header>
-      <Content
-        style={{
-          padding: 24,
-          width: "100%",
-          maxWidth: 1400,
-          margin: "0 auto",
-          boxSizing: "border-box",
-        }}
-      >
+
+        <nav className="ani-nav" aria-label="主导航">
+          {NAV_ITEMS.map((item) => {
+            const count =
+              scan && queue && item.stage
+                ? queue.counts[item.stage as keyof typeof queue.counts] ?? 0
+                : null;
+            return (
+              <button
+                key={item.key}
+                type="button"
+                className={`ani-nav-btn${page === item.key ? " is-active" : ""}`}
+                onClick={() => setPage(item.key)}
+              >
+                {item.icon}
+                <span>{item.label}</span>
+                {count !== null && <span className="ani-nav-count">{count}</span>}
+              </button>
+            );
+          })}
+        </nav>
+
+        {scan && queue && queue.counts.done > 0 && (
+          <Tooltip title="条目在页面之间是「移动」不是复制，已完成条目不会重复执行">
+            <Tag color="success" icon={<CheckCircleOutlined />} style={{ marginInlineEnd: 0 }}>
+              已完成 {queue.counts.done}
+            </Tag>
+          </Tooltip>
+        )}
+
+        <div className="ani-header-spacer" />
+
         <RunStatusBar
           ready={ready}
           scanId={scan?.scan_id}
           refreshTrigger={pendingTrigger}
           onNavigate={setPage}
         />
-        {scan && queue && (
-          <Space wrap size={8} style={{ marginBottom: 16 }}>
-            <Text type="secondary">流程：</Text>
-            {STEPS.map((step) => {
-              const active =
-                (step.key === "preview" && page === "templates") ||
-                (step.key !== "preview" && page === step.key);
-              return (
-                <Tag key={step.key} color={active ? "blue" : undefined}>
-                  {step.label} {queue.counts[step.key as keyof typeof queue.counts] ?? 0}
-                </Tag>
-              );
-            })}
-            <Text type="secondary" style={{ fontSize: 12 }}>
-              条目在页面之间是「移动」不是复制，同一文件不会重复出现或被重复执行。
-            </Text>
-          </Space>
-        )}
+
+        <Segmented
+          size="small"
+          value={mode}
+          onChange={(value) => setMode(value as "system" | "light" | "dark")}
+          options={[
+            { label: "自动", value: "system" },
+            { label: "浅色", value: "light" },
+            { label: "深色", value: "dark" },
+          ]}
+        />
+      </header>
+
+      <Content className="ani-content">
         {page === "scan" && (
           <ScanPage
             scan={scan}

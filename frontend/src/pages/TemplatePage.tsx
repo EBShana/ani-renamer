@@ -43,7 +43,6 @@ import ConflictModal, { statsText } from "../components/template/ConflictModal";
 import DuplicatesCard from "../components/template/DuplicatesCard";
 import NamingOptionsPanel from "../components/template/NamingOptionsPanel";
 import type {
-  Category,
   DuplicateGroup,
   ExecuteRow,
   FieldPayload,
@@ -62,7 +61,7 @@ import type {
 import { CATEGORY_LABELS } from "../types";
 import ListFilterBar, { EMPTY_FILTER, entryMatches, type ListFilterValue } from "../listFilters";
 
-const { Text, Title } = Typography;
+const { Text } = Typography;
 
 const DECISION_SOURCE_LABELS: Record<string, string> = {
   human: "人工确认",
@@ -1296,14 +1295,14 @@ export default function TemplatePage({
         onClick: handleExecute,
       }}
     >
-    <Space direction="vertical" size={16} style={{ width: "100%" }}>
-      <Card id="sec-preset" data-section>
-        <Row gutter={16} align="middle">
+    <Space direction="vertical" size={14} style={{ width: "100%" }}>
+      <div id="sec-preset" data-section className="ani-preset-bar">
+        <Row gutter={[12, 8]} align="middle">
           <Col flex="auto">
-            <Space wrap>
-              <Text type="secondary">命名预设</Text>
+            <Space wrap size={8}>
+              <Text strong>命名预设</Text>
               <Select
-                style={{ minWidth: 240 }}
+                style={{ minWidth: 210 }}
                 value={draft?.id}
                 onChange={onNamingPresetChange}
                 options={namingPresets.map((item) => ({
@@ -1312,28 +1311,33 @@ export default function TemplatePage({
                 }))}
               />
               <Input
-                style={{ minWidth: 200 }}
+                style={{ width: 190 }}
                 value={draft?.name ?? ""}
                 onChange={(event) =>
-                  setDraft((previous) => (previous ? { ...previous, name: event.target.value } : previous))
+                  setDraft((previous) =>
+                    previous ? { ...previous, name: event.target.value } : previous,
+                  )
                 }
                 placeholder="命名预设名称"
               />
-              {draft?.is_default && <Tag color="gold">默认命名预设</Tag>}
+              {draft?.is_default && (
+                <Tag color="gold" style={{ marginInlineEnd: 0 }}>
+                  默认
+                </Tag>
+              )}
               {namingDirtyTotal > 0 ? (
-                <Tag color="gold">已修改（命名，{namingDirtyTotal} 项）</Tag>
+                <Tag color="gold" style={{ marginInlineEnd: 0 }}>
+                  已修改（{namingDirtyTotal} 项）
+                </Tag>
               ) : (
-                <Tag color="green">和预设一致</Tag>
+                <Tag color="green" style={{ marginInlineEnd: 0 }}>
+                  和预设一致
+                </Tag>
               )}
             </Space>
-            <div style={{ marginTop: 4 }}>
-              <Text type="secondary" style={{ fontSize: 12 }}>
-                命名预设只管模板和命名选项。识别、AI、执行这些设置在工作流预设里选，扫描页顶部可以切换。
-              </Text>
-            </div>
           </Col>
           <Col>
-            <Space wrap>
+            <Space wrap size={6}>
               <Button type="primary" icon={<SaveOutlined />} loading={saving} onClick={handleSave}>
                 保存
               </Button>
@@ -1358,118 +1362,152 @@ export default function TemplatePage({
             </Space>
           </Col>
         </Row>
-      </Card>
+      </div>
 
-      <Row gutter={16}>
-        <Col xs={24} lg={15}>
-          <Card
-            title="模板编辑"
-            extra={
-              <Segmented
-                value={kind}
-                onChange={(value) => setKind(value as Kind)}
-                options={KIND_TABS.map((item) => ({ label: item.label, value: item.key }))}
+      <Row gutter={[14, 14]} align="top">
+        <Col xs={24} xl={10} xxl={9}>
+          <Space direction="vertical" size={14} style={{ width: "100%" }}>
+            <Card
+              title="模板编辑"
+              extra={
+                <Segmented
+                  size="small"
+                  value={kind}
+                  onChange={(value) => setKind(value as Kind)}
+                  options={KIND_TABS.map((item) => ({ label: item.label, value: item.key }))}
+                />
+              }
+            >
+              {currentTemplate?.legacy_dir && (
+                <Alert
+                  type="info"
+                  showIcon
+                  style={{ marginBottom: 10 }}
+                  message="这个预设还带着旧版的目录写法"
+                  description={`旧目录部分：${currentTemplate.legacy_dir}。保存预设后旧目录部分会被丢弃。`}
+                />
+              )}
+              <textarea
+                ref={editorRef}
+                className="template-editor"
+                value={currentTemplate?.pattern ?? ""}
+                onChange={(event) => patchTemplate(kind, { pattern: event.target.value })}
+                spellCheck={false}
+                placeholder="例如 {series} - S{season:02}E{episode:02}"
               />
-            }
-          >
-            {currentTemplate?.legacy_dir && (
-              <Alert
-                type="info"
-                showIcon
-                style={{ marginBottom: 12 }}
-                message="这个预设还带着旧版的目录写法"
-                description={`旧目录部分：${currentTemplate.legacy_dir}。现在已经改为按规范自动生成作品文件夹和季目录，保存预设后旧目录部分会被丢弃。`}
-              />
-            )}
-            <textarea
-              ref={editorRef}
-              className="template-editor"
-              value={currentTemplate?.pattern ?? ""}
-              onChange={(event) => patchTemplate(kind, { pattern: event.target.value })}
-              spellCheck={false}
-              placeholder="例如 {series} - S{season:02}E{episode:02}"
-            />
-            <div style={{ marginTop: 8 }}>
-              <Text type="secondary">
-                这里只编辑文件名；文件夹结构由系统自动生成。
-                支持 {"{变量}"} 与 {"{变量:02}"} 补零，{"{{ }}"} 可转义；空值会自动折叠分隔符。
-              </Text>
-            </div>
-            {validation.errors.length > 0 && (
-              <Alert
-                type="error"
-                showIcon
-                style={{ marginTop: 12 }}
-                message="模板存在问题"
-                description={validation.errors.join("；")}
-              />
-            )}
-            {validation.errors.length === 0 && validation.warnings.length > 0 && (
-              <Alert
-                type="warning"
-                showIcon
-                style={{ marginTop: 12 }}
-                message={validation.warnings.join("；")}
-              />
-            )}
+              <div style={{ marginTop: 6 }}>
+                <Text type="secondary" style={{ fontSize: 12 }}>
+                  只编辑文件名；目录按规范自动生成。支持 {"{变量}"} 与 {"{变量:02}"} 补零，空值自动折叠。
+                </Text>
+              </div>
+              {validation.errors.length > 0 && (
+                <Alert
+                  type="error"
+                  showIcon
+                  style={{ marginTop: 10 }}
+                  message="模板存在问题"
+                  description={validation.errors.join("；")}
+                />
+              )}
+              {validation.errors.length === 0 && validation.warnings.length > 0 && (
+                <Alert
+                  type="warning"
+                  showIcon
+                  style={{ marginTop: 10 }}
+                  message={validation.warnings.join("；")}
+                />
+              )}
 
-            <NamingOptionsPanel
-              configValues={configValues}
-              onUpdateConfig={(patch) => void updateConfig(patch)}
-            />
-          </Card>
-        </Col>
-        <Col xs={24} lg={9}>
-          <Card title="可用变量" extra={<Text type="secondary">点击插入光标位置</Text>}>
-            {groupedFields.map((group) => (
-              <div key={group.key} style={{ marginBottom: 12 }}>
-                <Divider orientation="left" orientationMargin={0} style={{ margin: "8px 0" }}>
-                  <Text type="secondary" style={{ fontSize: 12 }}>
+              <Divider style={{ margin: "14px 0 8px" }}>
+                <Text type="secondary" style={{ fontSize: 12 }}>
+                  可用变量（点击插入光标位置）
+                </Text>
+              </Divider>
+              {groupedFields.map((group) => (
+                <div key={group.key} style={{ marginBottom: 8 }}>
+                  <Text
+                    type="secondary"
+                    style={{ display: "block", fontSize: 11.5, marginBottom: 4 }}
+                  >
                     {group.label}
                   </Text>
-                </Divider>
-                <div className="variable-panel">
-                  {group.items.map((field) => (
-                    <Tooltip key={field.key} title={`${field.description}（示例：${field.example}）`}>
-                      <button className="variable-chip" onClick={() => insertVariable(field.key)}>
-                        {`{${field.key}}`}
-                      </button>
-                    </Tooltip>
-                  ))}
+                  <div className="variable-panel">
+                    {group.items.map((field) => (
+                      <Tooltip
+                        key={field.key}
+                        title={`${field.description}（示例：${field.example}）`}
+                      >
+                        <button
+                          type="button"
+                          className="variable-chip"
+                          onClick={() => insertVariable(field.key)}
+                        >
+                          {`{${field.key}}`}
+                        </button>
+                      </Tooltip>
+                    ))}
+                  </div>
                 </div>
-              </div>
-            ))}
-          </Card>
-        </Col>
-      </Row>
+              ))}
 
-      <Card
-        id="sec-preview"
-        data-section
-        title="预览"
-        extra={
-          <Space wrap>
-            {preview?.is_sample && <Tag>内置示例数据</Tag>}
-            {!preview?.is_sample && scan && <Tag color="blue">当前扫描</Tag>}
-            {preview && (
-              <Text type="secondary">
-                可执行 {preview.summary.ok} · 需注意 {preview.summary.warning} · 冲突 {preview.summary.error} · 跳过{" "}
-                {preview.summary.skip}
-              </Text>
-            )}
-            {!scan && (
-              <Button type="link" onClick={onGoScan}>
-                去扫描真实文件
-              </Button>
-            )}
-            <Tooltip title="先看四项门槛，全绿才能授权；每次授权只能用一次">
-              <Button icon={<SafetyCertificateOutlined />} onClick={() => void openAutoExecute()}>
-                自动执行（需授权）
-              </Button>
-            </Tooltip>
+              <NamingOptionsPanel
+                configValues={configValues}
+                onUpdateConfig={(patch) => void updateConfig(patch)}
+              />
+            </Card>
           </Space>
-        }
-      >
+        </Col>
+        <Col xs={24} xl={14} xxl={15}>
+          <div className="ani-sticky-preview">
+            <Card
+              id="sec-preview"
+              data-section
+              title="实时预览"
+              extra={
+                <Space wrap size={8}>
+                  {preview?.is_sample && <Tag style={{ marginInlineEnd: 0 }}>内置示例</Tag>}
+                  {!preview?.is_sample && scan && (
+                    <Tag color="blue" style={{ marginInlineEnd: 0 }}>
+                      当前扫描
+                    </Tag>
+                  )}
+                  {preview && (
+                    <Space size={4} style={{ fontSize: 12 }}>
+                      <Tag color="success" style={{ marginInlineEnd: 0 }}>
+                        可执行 {preview.summary.ok}
+                      </Tag>
+                      {preview.summary.warning > 0 && (
+                        <Tag color="warning" style={{ marginInlineEnd: 0 }}>
+                          注意 {preview.summary.warning}
+                        </Tag>
+                      )}
+                      {preview.summary.error > 0 && (
+                        <Tag color="error" style={{ marginInlineEnd: 0 }}>
+                          冲突 {preview.summary.error}
+                        </Tag>
+                      )}
+                      {preview.summary.skip > 0 && (
+                        <Tag style={{ marginInlineEnd: 0 }}>跳过 {preview.summary.skip}</Tag>
+                      )}
+                    </Space>
+                  )}
+                  {!scan && (
+                    <Button size="small" type="link" onClick={onGoScan}>
+                      去扫描真实文件
+                    </Button>
+                  )}
+                  <Tooltip title="先看四项门槛，全绿才能授权；每次授权只能用一次">
+                    <Button
+                      size="small"
+                      icon={<SafetyCertificateOutlined />}
+                      onClick={() => void openAutoExecute()}
+                    >
+                      自动执行（需授权）
+                    </Button>
+                  </Tooltip>
+                </Space>
+              }
+            >
         <Space wrap style={{ marginBottom: 12 }} align="center">
           <Segmented
             value={viewMode}
@@ -1601,7 +1639,7 @@ export default function TemplatePage({
                 treeData={previewTree.treeData}
                 expandedKeys={expandedKeys}
                 onExpand={(keys) => setExpandedKeys(keys as string[])}
-                height={560}
+                height={620}
                 selectable={false}
                 blockNode
                 showLine
@@ -1618,7 +1656,10 @@ export default function TemplatePage({
             description="需要回退时，到下面的「执行记录」里点「撤销」。"
           />
         )}
-      </Card>
+            </Card>
+          </div>
+        </Col>
+      </Row>
 
       {progress && (
         <Card

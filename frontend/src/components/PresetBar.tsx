@@ -2,7 +2,6 @@ import { useEffect, useMemo, useState } from "react";
 import {
   Alert,
   Button,
-  Card,
   Divider,
   Input,
   InputNumber,
@@ -244,11 +243,11 @@ export default function PresetBar({
   };
 
   return (
-    <Card size="small" style={{ borderLeft: "3px solid var(--ani-primary)" }}>
-      <Space wrap size={12} align="center">
+    <div className="ani-preset-bar">
+      <Space wrap size={10} align="center" style={{ width: "100%" }}>
         <Text strong>工作流预设</Text>
         <Select
-          style={{ minWidth: 240 }}
+          style={{ minWidth: 210 }}
           value={workflowPresetId ?? undefined}
           onChange={(value) => onWorkflowPresetChange(value)}
           options={workflowPresets.map((item) => ({
@@ -258,14 +257,23 @@ export default function PresetBar({
           placeholder="选择工作流预设"
         />
         {dirty ? (
-          <Tag color="gold">已修改（工作流，{diffCount} 项）</Tag>
+          <Tag color="gold" style={{ marginInlineEnd: 0 }}>
+            已修改（{diffCount} 项）
+          </Tag>
         ) : (
-          <Tag color="green">和预设一致</Tag>
+          <Tag color="green" style={{ marginInlineEnd: 0 }}>
+            和预设一致
+          </Tag>
         )}
-        {namingChanged && <Tag color="blue">命名预设已换</Tag>}
-        <Text type="secondary">使用哪个命名预设</Text>
+        {namingChanged && (
+          <Tag color="blue" style={{ marginInlineEnd: 0 }}>
+            命名预设已换
+          </Tag>
+        )}
+        <Divider type="vertical" />
+        <Text type="secondary">命名预设</Text>
         <Select
-          style={{ minWidth: 200 }}
+          style={{ minWidth: 190 }}
           value={namingPresetId ?? undefined}
           onChange={(value) => onNamingPresetChange(value)}
           options={namingPresets.map((item) => ({
@@ -288,38 +296,49 @@ export default function PresetBar({
         <Button disabled={!currentPreset} onClick={() => setSaveAsOpen(true)}>
           另存为新预设
         </Button>
-        {!dirty && (
-          <Text type="secondary" style={{ fontSize: 12 }}>
-            工作流预设只换识别、AI、执行这些设置；模板和命名选项在「模板与预览」页编辑。
-          </Text>
-        )}
       </Space>
 
       {tuneOpen && (
         <>
           <Divider style={{ margin: "12px 0" }} />
-          {groups.map((group) => (
-            <div key={group.key} style={{ marginBottom: 12 }}>
-              <Text strong>{group.label}</Text>
-              <Text type="secondary" style={{ fontSize: 12, marginLeft: 8 }}>
-                {GROUP_HINTS[group.key] ?? ""}
-              </Text>
-              <div style={{ marginTop: 8 }}>
+          <div
+            style={{
+              display: "grid",
+              gridTemplateColumns: "repeat(auto-fit, minmax(460px, 1fr))",
+              gap: 16,
+            }}
+          >
+            {groups.map((group) => (
+              <div
+                key={group.key}
+                style={{
+                  padding: 12,
+                  borderRadius: 9,
+                  background: "var(--ani-subtle)",
+                  border: "1px solid var(--ani-border)",
+                }}
+              >
+                <div style={{ marginBottom: 8 }}>
+                  <Text strong>{group.label}</Text>
+                  <Text type="secondary" style={{ fontSize: 12, marginLeft: 8 }}>
+                    {GROUP_HINTS[group.key] ?? ""}
+                  </Text>
+                </div>
                 {group.fields.map((field) => (
                   <div
                     key={field.key}
-                    style={{ display: "flex", alignItems: "center", gap: 12, marginBottom: 6 }}
+                    style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 7 }}
                   >
-                    <div style={{ width: 220 }}>
-                      <Text>{field.label}</Text>
+                    <div style={{ width: 176, flexShrink: 0 }}>
+                      <Text style={{ fontSize: 12.5 }}>{field.label}</Text>
                     </div>
                     <div style={{ flex: 1 }}>{renderField(field)}</div>
                   </div>
                 ))}
               </div>
-            </div>
-          ))}
-          <Space>
+            ))}
+          </div>
+          <Space style={{ marginTop: 12 }}>
             <Button type="primary" loading={savingSettings} onClick={saveSettings}>
               保存微调
             </Button>
@@ -352,6 +371,6 @@ export default function PresetBar({
           onPressEnter={saveAsNew}
         />
       </Modal>
-    </Card>
+    </div>
   );
 }

@@ -1,7 +1,5 @@
 import { useEffect, useState, type ReactNode } from "react";
-import { Button, Typography, theme } from "antd";
-
-const { Text } = Typography;
+import { Button } from "antd";
 
 export interface SectionItem {
   id: string;
@@ -21,9 +19,8 @@ interface Props {
   primaryAction?: PrimaryAction;
 }
 
-/** 页面左侧的固定窄栏：顶部是本页主按钮，下面只在本页内跳板块。 */
+/** 页面左侧固定快捷轨：顶部是本页主按钮，下方是板块快速跳转；窄屏自动收成顶条。 */
 export function SectionNav({ items, primaryAction }: Props) {
-  const { token } = theme.useToken();
   const [active, setActive] = useState(items[0]?.id ?? "");
   const signature = items.map((item) => item.id).join(",");
 
@@ -35,7 +32,7 @@ export function SectionNav({ items, primaryAction }: Props) {
       for (const item of items) {
         const node = document.getElementById(item.id);
         if (!node) continue;
-        if (node.getBoundingClientRect().top <= 160) current = item.id;
+        if (node.getBoundingClientRect().top <= 140) current = item.id;
       }
       setActive((prev) => (prev === current ? prev : current));
     };
@@ -60,86 +57,36 @@ export function SectionNav({ items, primaryAction }: Props) {
   };
 
   return (
-    <div
-      style={{
-        position: "sticky",
-        top: 16,
-        flex: "0 0 auto",
-        width: 104,
-        padding: 8,
-        borderRadius: 8,
-        background: token.colorBgContainer,
-        border: `1px solid ${token.colorBorderSecondary}`,
-        maxHeight: "calc(100vh - 96px)",
-        overflow: "auto",
-        boxSizing: "border-box",
-      }}
-    >
+    <aside className="ani-rail" aria-label="页面导航">
       {primaryAction && (
-        <div style={{ marginBottom: 10 }}>
+        <div className="ani-rail-cta">
           <Button
             type="primary"
             block
-            size="large"
             loading={primaryAction.loading}
             disabled={primaryAction.disabled}
             onClick={primaryAction.onClick}
-            style={{
-              height: 46,
-              paddingInline: 4,
-              fontWeight: 600,
-              fontSize: 16,
-              whiteSpace: "normal",
-              lineHeight: 1.2,
-            }}
           >
             {primaryAction.label}
           </Button>
-          <Text
-            type="secondary"
-            style={{
-              display: "block",
-              marginTop: 6,
-              fontSize: 12,
-              textAlign: "center",
-              whiteSpace: "nowrap",
-            }}
-          >
-            {primaryAction.hint}
-          </Text>
+          <div className="ani-rail-hint">{primaryAction.hint}</div>
         </div>
       )}
       {items.length > 1 &&
-        items.map((item) => {
-          const current = item.id === active;
-          return (
-            <div
-              key={item.id}
-              onClick={() => jump(item.id)}
-              style={{
-                padding: "5px 6px",
-                marginBottom: 2,
-                borderRadius: 6,
-                cursor: "pointer",
-                fontSize: 13,
-                lineHeight: "18px",
-                color: current ? token.colorPrimary : token.colorTextSecondary,
-                background: current ? token.colorPrimaryBg : "transparent",
-                fontWeight: current ? 600 : 400,
-                userSelect: "none",
-                wordBreak: "break-word",
-                overflowWrap: "anywhere",
-              }}
-            >
-              {item.label}
-            </div>
-          );
-        })}
-    </div>
+        items.map((item) => (
+          <div
+            key={item.id}
+            className={`ani-rail-item${item.id === active ? " is-active" : ""}`}
+            onClick={() => jump(item.id)}
+          >
+            {item.label}
+          </div>
+        ))}
+    </aside>
   );
 }
 
-/** 把页面内容和左侧固定窄栏摆在一起；没有板块也没有主按钮时整栏不显示。 */
+/** 把全宽主内容和左侧固定快捷轨组合在一起。 */
 export default function PageSections({
   items,
   primaryAction,
@@ -150,9 +97,9 @@ export default function PageSections({
   children: ReactNode;
 }) {
   return (
-    <div style={{ display: "flex", gap: 16, alignItems: "flex-start", width: "100%" }}>
+    <div className="ani-page-layout">
       <SectionNav items={items} primaryAction={primaryAction} />
-      <div style={{ flex: 1, minWidth: 0 }}>{children}</div>
+      <div className="ani-page-main">{children}</div>
     </div>
   );
 }

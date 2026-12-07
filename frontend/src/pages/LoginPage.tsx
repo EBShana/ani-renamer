@@ -32,32 +32,31 @@ export default function LoginPage({ onLoggedIn }: Props) {
   };
 
   return (
-    <div
-      style={{
-        minHeight: "100vh",
-        display: "flex",
-        alignItems: "center",
-        justifyContent: "center",
-        background: "var(--ani-bg)",
-      }}
-    >
-      <Card style={{ width: 360 }}>
-        <Title level={4} style={{ marginBottom: 4 }}>
-          Anime Renamer
-        </Title>
+    <div className="ani-login-shell">
+      <Card className="ani-login-card" styles={{ body: { padding: 28 } }}>
+        <div className="ani-brand" style={{ marginBottom: 8 }}>
+          <span className="ani-brand-mark" aria-hidden>
+            A
+          </span>
+          <Title level={4} style={{ margin: 0 }}>
+            Anime Renamer
+          </Title>
+        </div>
         <Text type="secondary">已开启访问密码，请输入密码后进入。</Text>
         <Input.Password
+          size="large"
           prefix={<LockOutlined />}
           placeholder="访问密码"
           value={password}
           autoFocus
           onChange={(event) => setPassword(event.target.value)}
           onPressEnter={submit}
-          style={{ marginTop: 16 }}
+          style={{ marginTop: 18 }}
         />
         {error && <Alert type="error" showIcon message={error} style={{ marginTop: 12 }} />}
         <Button
           type="primary"
+          size="large"
           block
           loading={busy}
           onClick={submit}

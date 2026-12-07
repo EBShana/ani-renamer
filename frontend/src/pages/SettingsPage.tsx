@@ -5,7 +5,6 @@ import {
   Card,
   Col,
   Collapse,
-  Divider,
   Empty,
   Input,
   InputNumber,
@@ -46,7 +45,7 @@ const EMPTY_RULE: RuleInput = {
   sample: "",
 };
 
-const { Text, Title } = Typography;
+const { Text } = Typography;
 
 const formatTime = (value?: string) => {
   if (!value) return "—";
@@ -614,133 +613,120 @@ export default function SettingsPage() {
         { id: "sec-auth", label: "访问密码" },
         { id: "sec-network", label: "网络连通性" },
       ]}
+      primaryAction={{
+        label: "保存设置",
+        hint: "写入 settings.json",
+        loading: saving,
+        onClick: () => void handleSave(),
+      }}
     >
-    <Space direction="vertical" size={16} style={{ width: "100%" }}>
-      <Card id="sec-env" data-section>
-        <Title level={5} style={{ marginTop: 0 }}>
-          运行环境
-        </Title>
-        <Alert
-          type="info"
-          showIcon
-          message={`媒体根目录：${schema.media_root}`}
-          description="容器部署时请把动画目录挂载到该路径；所有扫描路径都必须位于此目录内。"
-        />
-        <Alert
-          type="success"
-          showIcon
-          style={{ marginTop: 12 }}
-          message="这里是所有工作流设置的唯一来源"
-          description="字幕、特典、季号、冲突处理等设置对所有预设生效。预设现在会保存整套设置；切换预设时如果和当前设置不一样，系统会先问你，也可以选只换名字不改设置。"
-        />
-        {configNotices.length > 0 && (
-          <Alert
-            type="warning"
-            showIcon
-            style={{ marginTop: 12 }}
-            message="检测到配置文件里的中文目录名被重复编码，已经自动修复并写回"
-            description={
-              <div>
-                {configNotices.map((notice) => (
-                  <div key={notice.key}>
-                    {notice.key === "parse.special_dir_names" ? "特典类目录名" : "通用目录名"}：
-                    <Text delete>{notice.before}</Text>
-                    <Text> → </Text>
-                    <Text strong>{notice.after}</Text>
+    <Space direction="vertical" size={14} style={{ width: "100%" }}>
+      <Row gutter={[14, 14]}>
+        <Col xs={24} xxl={12}>
+          <Card id="sec-env" data-section title="运行环境" style={{ height: "100%" }}>
+            <Alert
+              type="info"
+              showIcon
+              message={`媒体根目录：${schema.media_root}`}
+              description="所有扫描路径都必须位于此目录内。这里是所有工作流设置的唯一来源，修改保存后立即生效。"
+            />
+            {configNotices.length > 0 && (
+              <Alert
+                type="warning"
+                showIcon
+                style={{ marginTop: 10 }}
+                message="检测到配置文件里的中文目录名被重复编码，已经自动修复并写回"
+                description={
+                  <div>
+                    {configNotices.map((notice) => (
+                      <div key={notice.key}>
+                        {notice.key === "parse.special_dir_names" ? "特典类目录名" : "通用目录名"}：
+                        <Text delete>{notice.before}</Text>
+                        <Text> → </Text>
+                        <Text strong>{notice.after}</Text>
+                      </div>
+                    ))}
                   </div>
-                ))}
-                <Text type="secondary">
-                  下次保存设置时会按界面上的内容写入标准 UTF-8 中文。
-                </Text>
-              </div>
-            }
-          />
-        )}
-        {rules.length > 0 && (
-          <Collapse
-            style={{ marginTop: 12 }}
-            items={[
-              {
-                key: "rules",
-                label: `识别规则（${rules.length} 条，数据驱动，可扩展）`,
-                children: (
-                  <Space direction="vertical" size={12} style={{ width: "100%" }}>
-                    <Space wrap>
-                      <Button size="small" onClick={openCreateRule}>
-                        新增规则
-                      </Button>
-                      <Popconfirm
-                        title="恢复内置规则？"
-                        description="只重置内置规则，你自己新增的规则会保留。"
-                        onConfirm={() => void restoreRules()}
-                      >
-                        <Button size="small">恢复内置默认</Button>
-                      </Popconfirm>
-                      <Text type="secondary">内置规则可以停用或改优先级，但不能删除。</Text>
-                    </Space>
-                    <Alert
-                      type="warning"
-                      showIcon
-                      message="规则改动只对下一次扫描生效"
-                      description="已经生成的扫描结果不会自动重新识别；需要时请重新扫描。保存时会校验正则，写错会给出中文提示。"
-                    />
-                    <Table
-                      rowKey="id"
-                      size="small"
-                      columns={ruleColumns}
-                      dataSource={rules}
-                      pagination={false}
-                      scroll={{ x: 1200 }}
-                    />
-                  </Space>
-                ),
-              },
-            ]}
-          />
-        )}
-      </Card>
-
-      <Card id="sec-auto-execute" data-section title="自动执行">
-        <Alert
-          type="warning"
-          showIcon
-          message="开启后程序可能在无人看守时改动真实文件，请先看完这段风险"
-          description={
-            <ul style={{ margin: 0, paddingLeft: 18 }}>
-              <li>无人看守时可能改错文件：命名模板、目录组或目标路径判断有误，都会直接改动真实文件。</li>
-              <li>撤销依赖执行记录；如果文件随后被移动、覆盖，或原目标已不存在，撤销未必能完全恢复。</li>
-              <li>这个开关只是允许自动执行；每次自动执行仍要单独授权，授权只能用一次。</li>
-              <li>预览零警告、零冲突、零未归属、季号全部确定四项门槛必须全绿，缺一项都会拒绝执行。</li>
-            </ul>
-          }
-        />
-        <Row gutter={16} align="middle" style={{ marginTop: 16 }}>
-          <Col xs={24} md={7}>
-            <div style={{ fontWeight: 500 }}>允许自动执行（每次仍需单独授权）</div>
-            <Text type="secondary" style={{ fontSize: 12 }}>
-              execution.auto_execute_enabled
-            </Text>
-          </Col>
-          <Col xs={24} md={9}>
-            <Space size={12}>
-              <Switch
-                checked={Boolean(values["execution.auto_execute_enabled"])}
-                onChange={(checked) => updateValue("execution.auto_execute_enabled", checked)}
+                }
               />
-              <Text>
-                {values["execution.auto_execute_enabled"]
-                  ? "已开启：仍需每次单独授权"
-                  : "已关闭（默认）"}
-              </Text>
-            </Space>
-          </Col>
-          <Col xs={24} md={8}>
-            <Text type="secondary" style={{ fontSize: 12 }}>
-              默认关闭。改完要点页面底部的「保存设置」才生效；保存后去「模板与预览」页点「自动执行（需授权）」。
-            </Text>
-          </Col>
-        </Row>
-      </Card>
+            )}
+            {rules.length > 0 && (
+              <Collapse
+                style={{ marginTop: 10 }}
+                items={[
+                  {
+                    key: "rules",
+                    label: `识别规则（${rules.length} 条，数据驱动，可扩展）`,
+                    children: (
+                      <Space direction="vertical" size={10} style={{ width: "100%" }}>
+                        <Space wrap>
+                          <Button size="small" onClick={openCreateRule}>
+                            新增规则
+                          </Button>
+                          <Popconfirm
+                            title="恢复内置规则？"
+                            description="只重置内置规则，你自己新增的规则会保留。"
+                            onConfirm={() => void restoreRules()}
+                          >
+                            <Button size="small">恢复内置默认</Button>
+                          </Popconfirm>
+                          <Text type="secondary" style={{ fontSize: 12 }}>
+                            改动只对下一次扫描生效；内置规则不可删除。
+                          </Text>
+                        </Space>
+                        <Table
+                          rowKey="id"
+                          size="small"
+                          columns={ruleColumns}
+                          dataSource={rules}
+                          pagination={false}
+                          scroll={{ x: 1100 }}
+                        />
+                      </Space>
+                    ),
+                  },
+                ]}
+              />
+            )}
+          </Card>
+        </Col>
+        <Col xs={24} xxl={12}>
+          <Card id="sec-auto-execute" data-section title="自动执行" style={{ height: "100%" }}>
+            <Alert
+              type="warning"
+              showIcon
+              message="开启后程序可能在无人看守时改动真实文件，请先确认风险"
+              description={
+                <ul style={{ margin: 0, paddingLeft: 18, fontSize: 12 }}>
+                  <li>配置有误时可能改错真实文件；撤销依赖执行记录，覆盖后未必能恢复。</li>
+                  <li>此开关仅允许自动执行；每次执行仍需单独一次性授权，且四项门槛必须全绿。</li>
+                </ul>
+              }
+            />
+            <Row gutter={12} align="middle" style={{ marginTop: 14 }}>
+              <Col xs={24} md={10}>
+                <div style={{ fontWeight: 500 }}>允许自动执行（每次仍需单独授权）</div>
+                <Text type="secondary" style={{ fontSize: 12 }}>
+                  execution.auto_execute_enabled
+                </Text>
+              </Col>
+              <Col xs={24} md={14}>
+                <Space size={10} wrap>
+                  <Switch
+                    checked={Boolean(values["execution.auto_execute_enabled"])}
+                    onChange={(checked) => updateValue("execution.auto_execute_enabled", checked)}
+                  />
+                  <Text>
+                    {values["execution.auto_execute_enabled"]
+                      ? "已开启：仍需每次单独授权"
+                      : "已关闭（默认）"}
+                  </Text>
+                </Space>
+              </Col>
+            </Row>
+          </Card>
+        </Col>
+      </Row>
 
       {groups.map((group) => (
         <Card
@@ -841,83 +827,92 @@ export default function SettingsPage() {
         </Space>
       </Card>
 
-      <Card id="sec-auth" data-section title="访问密码" extra={<Text type="secondary">密码只保存不可逆哈希</Text>}>
-        <Space direction="vertical" size={12} style={{ width: "100%" }}>
-          <Alert
-            type={authEnabled ? "success" : "info"}
-            showIcon
-            message={authEnabled ? "访问密码已开启" : "当前未设置访问密码"}
-            description={
-              authEnabled
-                ? "打开网页需要先登录，登录状态约 7 天；忘记密码时可在 settings.json 里删除 auth 字段并重启容器。"
-                : "保持现在「直接打开就能用」的状态。设置后所有接口（健康检查除外）都需要登录。"
-            }
-          />
-          <Space wrap>
-            <Button
-              type="primary"
-              onClick={() => {
-                setPasswordValue("");
-                setPasswordOpen(true);
-              }}
-            >
-              {authEnabled ? "修改密码" : "设置访问密码"}
-            </Button>
-            {authEnabled && (
-              <Popconfirm
-                title="关闭访问密码？"
-                description="关闭后打开网页不再需要登录。"
-                onConfirm={() => void disablePassword()}
-              >
-                <Button danger>关闭密码</Button>
-              </Popconfirm>
-            )}
-            {authEnabled && <Button onClick={() => void logout()}>退出登录</Button>}
-          </Space>
-        </Space>
-      </Card>
+      <Row gutter={[14, 14]}>
+        <Col xs={24} xl={12}>
+          <Card
+            id="sec-auth"
+            data-section
+            title="访问密码"
+            extra={<Text type="secondary">仅保存不可逆哈希</Text>}
+            style={{ height: "100%" }}
+          >
+            <Space direction="vertical" size={12} style={{ width: "100%" }}>
+              <Alert
+                type={authEnabled ? "success" : "info"}
+                showIcon
+                message={authEnabled ? "访问密码已开启" : "当前未设置访问密码"}
+                description={
+                  authEnabled
+                    ? "打开网页需要先登录，登录状态约 7 天；忘记密码时可在 settings.json 里删除 auth 字段并重启容器。"
+                    : "保持现在「直接打开就能用」的状态。设置后所有接口（健康检查除外）都需要登录。"
+                }
+              />
+              <Space wrap>
+                <Button
+                  type="primary"
+                  onClick={() => {
+                    setPasswordValue("");
+                    setPasswordOpen(true);
+                  }}
+                >
+                  {authEnabled ? "修改密码" : "设置访问密码"}
+                </Button>
+                {authEnabled && (
+                  <Popconfirm
+                    title="关闭访问密码？"
+                    description="关闭后打开网页不再需要登录。"
+                    onConfirm={() => void disablePassword()}
+                  >
+                    <Button danger>关闭密码</Button>
+                  </Popconfirm>
+                )}
+                {authEnabled && <Button onClick={() => void logout()}>退出登录</Button>}
+              </Space>
+            </Space>
+          </Card>
+        </Col>
+        <Col xs={24} xl={12}>
+          <Card
+            id="sec-network"
+            data-section
+            title="网络连通性测试"
+            extra={<Text type="secondary">使用上方代理和 API Key</Text>}
+            style={{ height: "100%" }}
+          >
+            <Space direction="vertical" size={12} style={{ width: "100%" }}>
+              <Space wrap>
+                <Button icon={<ApiOutlined />} loading={testing} onClick={handleTest}>
+                  测试 TMDB 连通性
+                </Button>
+                <Text type="secondary" style={{ fontSize: 12 }}>
+                  容器连宿主机代理请填 http://host.docker.internal:端口
+                </Text>
+              </Space>
+              {testResult && (
+                <Alert
+                  type={testResult.ok ? "success" : "error"}
+                  showIcon
+                  message={testResult.message}
+                  description={
+                    testResult.detail ||
+                    (testResult.proxy ? "本次通过代理连接 TMDB" : "本次为直连")
+                  }
+                />
+              )}
+            </Space>
+          </Card>
+        </Col>
+      </Row>
 
-      <Card
-        id="sec-network"
-        data-section
-        title="网络连通性测试"
-        extra={<Text type="secondary">会使用上面的代理和 API Key</Text>}
-      >
-        <Space direction="vertical" size={12} style={{ width: "100%" }}>
-          <Space wrap>
-            <Button icon={<ApiOutlined />} loading={testing} onClick={handleTest}>
-              测试 TMDB 连通性
-            </Button>
-            <Text type="secondary">
-              代理跑在 Windows 宿主机、程序在 Docker 里时，代理地址要填
-              http://host.docker.internal:端口，不能填 127.0.0.1。
-            </Text>
-          </Space>
-          {testResult && (
-            <Alert
-              type={testResult.ok ? "success" : "error"}
-              showIcon
-              message={testResult.message}
-              description={
-                testResult.detail ||
-                (testResult.proxy ? "本次通过代理连接 TMDB" : "本次为直连")
-              }
-            />
-          )}
-        </Space>
-      </Card>
-
-      <Card>
-        <Space>
+      <Card size="small">
+        <Space wrap>
           <Button type="primary" icon={<SaveOutlined />} loading={saving} onClick={handleSave}>
             保存设置
           </Button>
-          <Text type="secondary">配置保存在 /config/settings.json，可随容器一起备份。</Text>
+          <Text type="secondary" style={{ fontSize: 12 }}>
+            配置保存在 /config/settings.json，保存后立即生效，也可随时点击左侧「保存设置」按钮。
+          </Text>
         </Space>
-        <Divider />
-        <Text type="secondary">
-          设置保存后立即生效。预设会保存整套设置和三种命名规则；切换预设时按「先问再做」处理。
-        </Text>
       </Card>
 
       <Modal

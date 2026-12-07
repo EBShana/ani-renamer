@@ -24,6 +24,7 @@ import { ApiOutlined, CloseOutlined, PlusOutlined, SaveOutlined } from "@ant-des
 import type { ColumnsType } from "antd/es/table";
 import { api } from "../api";
 import PageSections from "../components/SectionNav";
+import IntegrationCard from "../components/settings/IntegrationCard";
 import type {
   ConfigFieldSpec,
   ConfigRepairNotice,
@@ -610,6 +611,7 @@ export default function SettingsPage() {
         { id: "sec-auto-execute", label: "自动执行" },
         ...groups.map((group) => ({ id: `sec-setting-${group.key}`, label: group.label })),
         { id: "sec-patterns", label: "命名规律缓存" },
+        { id: "sec-integration", label: "外部联动" },
         { id: "sec-auth", label: "访问密码" },
         { id: "sec-network", label: "网络连通性" },
       ]}
@@ -826,6 +828,8 @@ export default function SettingsPage() {
           />
         </Space>
       </Card>
+
+      <IntegrationCard />
 
       <Row gutter={[14, 14]}>
         <Col xs={24} xl={12}>

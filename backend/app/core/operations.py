@@ -34,8 +34,16 @@ from ..store import (
     update_operation_summary,
     update_run,
 )
-from .executor import DirIndex, build_group_map, cleanup_done_sources, execute_item, find_existing
+from .executor import (
+    DirIndex,
+    build_group_map,
+    cleanup_done_sources,
+    execute_item,
+    find_existing,
+    normalize_transfer_mode,
+)
 from .lexicon import special_dir_name_set
+from .scraper import scrape_operation
 
 BATCH_SIZE = 100
 ACTIVE_STATUSES = ("queued", "running", "paused")
@@ -231,13 +239,17 @@ def create_operation(
     items: list[dict],
     groups: list[dict],
     policy: str,
+    transfer_mode: str = "move",
+    extra_summary: dict | None = None,
 ) -> tuple[str, int]:
     """先把整份执行计划写入数据库，返回（任务编号, 批次总数）。"""
+    mode = normalize_transfer_mode(transfer_mode)
     batch_size, _, _, _ = _batch_settings()
     actionable = sum(1 for item in items if item.get("status") == "planned")
     batch_count = max(1, (actionable + batch_size - 1) // batch_size) if actionable else 0
     summary = {
         "conflict_policy": policy,
+        "transfer_mode": mode,
         "groups": groups,
         "total": len(items),
         "done": 0,
@@ -245,6 +257,8 @@ def create_operation(
         "failed": 0,
         "conflict": sum(1 for item in items if item.get("status") == "conflict"),
     }
+    if extra_summary:
+        summary.update(extra_summary)
     operation_id = create_pending_operation(
         scan_id=scan_id,
         preset_id=preset_id,
@@ -408,7 +422,13 @@ class OperationManager:
         with self._lock:
             return self._operation_id if self.running() else None
 
-    def start(self, operation_id: str, policy: str, keep_empty_dirs: bool) -> bool:
+    def start(
+        self,
+        operation_id: str,
+        policy: str,
+        keep_empty_dirs: bool,
+        transfer_mode: str | None = None,
+    ) -> bool:
         with self._lock:
             if self.running():
                 return False
@@ -417,7 +437,7 @@ class OperationManager:
             self._cancel.clear()
             self._thread = threading.Thread(
                 target=self._run,
-                args=(operation_id, policy, keep_empty_dirs),
+                args=(operation_id, policy, keep_empty_dirs, transfer_mode),
                 name=f"execute-{operation_id}",
                 daemon=True,
             )
@@ -458,14 +478,22 @@ class OperationManager:
             save_scan(scan)
         _release_run(operation_id, "cancelled")
 
-    def _finish(self, operation_id: str, policy: str, groups: list[dict], keep_empty_dirs: bool) -> None:
+    def _finish(
+        self,
+        operation_id: str,
+        policy: str,
+        groups: list[dict],
+        keep_empty_dirs: bool,
+        transfer_mode: str = "move",
+    ) -> None:
+        mode = normalize_transfer_mode(transfer_mode)
         low_io = bool(load_settings().get("execution.network_drive_mode"))
         try:
             _write_move_markers(operation_id)
         except Exception:
             # 标记文件写失败不影响执行结果
             pass
-        if not keep_empty_dirs:
+        if mode != "hardlink" and not keep_empty_dirs:
             try:
                 group_map = build_group_map(groups, get_media_root())
                 cleanup_done_sources(
@@ -476,11 +504,47 @@ class OperationManager:
                 pass
         counts = operation_item_counts(operation_id)
         status = "conflict" if counts["conflict"] else ("partial" if counts["failed"] else "done")
+        operation_now = get_operation(operation_id) or {}
+        scan_id = str(operation_now.get("scan_id") or "")
+        scan = get_scan(scan_id) if scan_id else None
+        op_summary = operation_now.get("summary") or {}
+        settings_now = load_settings()
+        should_scrape = counts["done"] > 0 and (
+            bool(op_summary.get("scrape_requested"))
+            if "scrape_requested" in op_summary and op_summary.get("scrape_requested") is not None
+            else bool(settings_now.get("scraper.enabled"))
+        )
+        if should_scrape:
+            try:
+                scrape_res = scrape_operation(
+                    operation_now, scan, settings_now, get_media_root()
+                )
+                known_scraped = list(op_summary.get("scraped_files") or [])
+                for fpath in scrape_res.get("files_written") or []:
+                    if fpath not in known_scraped:
+                        known_scraped.append(fpath)
+                update_operation_summary(
+                    operation_id,
+                    {
+                        "scrape": {
+                            "works_scraped": scrape_res["works_scraped"],
+                            "nfo_written": scrape_res["nfo_written"],
+                            "images_downloaded": scrape_res["images_downloaded"],
+                            "skipped": scrape_res["skipped"],
+                            "failed": scrape_res["failed"],
+                            "errors": (scrape_res.get("errors") or [])[:10],
+                        },
+                        "scraped_files": known_scraped,
+                    },
+                )
+            except Exception as exc:
+                update_operation_summary(
+                    operation_id,
+                    {"scrape": {"works_scraped": 0, "nfo_written": 0, "images_downloaded": 0, "skipped": 0, "failed": 1, "errors": [str(exc)]}},
+                )
         finalize_operation(operation_id, status, build_summary(operation_id, policy, groups))
         # 第 5 步：成功的条目移出预览清单，失败 / 跳过 / 冲突的留在原处并带上原因
         operation = get_operation(operation_id)
-        scan_id = str((operation or {}).get("scan_id") or "")
-        scan = get_scan(scan_id) if scan_id else None
         if scan is not None:
             apply_operation_result(scan, operation or {})
             if self._needs_light_check(operation, status, counts):
@@ -488,9 +552,17 @@ class OperationManager:
             save_scan(scan)
         _track_run(operation_id, status, scan, operation, counts)
 
-    def _run(self, operation_id: str, policy: str, keep_empty_dirs: bool) -> None:
+    def _run(
+        self,
+        operation_id: str,
+        policy: str,
+        keep_empty_dirs: bool,
+        transfer_mode: str | None = None,
+    ) -> None:
         operation = get_operation(operation_id)
-        groups = list(((operation or {}).get("summary") or {}).get("groups") or [])
+        summary = (operation or {}).get("summary") or {}
+        mode = normalize_transfer_mode(transfer_mode or summary.get("transfer_mode"))
+        groups = list(summary.get("groups") or [])
         group_map = build_group_map(groups, get_media_root())
         media_root = get_media_root()
         processed = operation_item_counts(operation_id)["processed"]
@@ -532,6 +604,7 @@ class OperationManager:
                         retry_times,
                         retry_backoff,
                         index,
+                        mode,
                     )
                     processed += 1
                     # 条目状态 + 整体进度只提交一次；在 Windows 挂载盘上每次提交都要 fsync，
@@ -556,7 +629,7 @@ class OperationManager:
                 if batch_delay > 0 and pending_operation_items(operation_id, limit=1):
                     time.sleep(batch_delay)
             write_conn.close()
-            self._finish(operation_id, policy, groups, keep_empty_dirs)
+            self._finish(operation_id, policy, groups, keep_empty_dirs, mode)
         except Exception as exc:  # 任务意外中断：保留现场，历史里可以续跑
             try:
                 update_operation_progress(operation_id, processed, f"中断：{exc}", batch_index)
@@ -584,15 +657,20 @@ def _execute_with_retry(
     retry_times: int,
     retry_backoff: int,
     index: DirIndex | None = None,
+    transfer_mode: str = "move",
 ) -> tuple[str, str, str]:
-    """移动失败时按设置重试；文件名 / 路径类永久错误不重试。"""
-    status, target, text = execute_item(item, group_map, media_root, policy, index)
+    """移动或硬链接失败时按设置重试；跨卷/文件名/路径类永久错误不重试。"""
+    status, target, text = execute_item(item, group_map, media_root, policy, index, transfer_mode)
     attempt = 0
-    while status == "failed" and text.startswith("移动失败") and attempt < retry_times:
+    while (
+        status == "failed"
+        and (text.startswith("移动失败") or (text.startswith("硬链接失败") and "不在同一文件系统" not in text))
+        and attempt < retry_times
+    ):
         attempt += 1
         if retry_backoff > 0:
             time.sleep(retry_backoff * attempt)
-        status, target, text = execute_item(item, group_map, media_root, policy, index)
+        status, target, text = execute_item(item, group_map, media_root, policy, index, transfer_mode)
     return status, target, text
 
 

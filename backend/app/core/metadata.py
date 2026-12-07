@@ -15,6 +15,9 @@ from ..config import load_settings
 
 TMDB_BASE = "https://api.themoviedb.org/3"
 TMDB_IMAGE = "https://image.tmdb.org/t/p/w342"
+TMDB_IMAGE_POSTER = "https://image.tmdb.org/t/p/w780"
+TMDB_IMAGE_BACKDROP = "https://image.tmdb.org/t/p/w1280"
+TMDB_IMAGE_STILL = "https://image.tmdb.org/t/p/w780"
 BG_BASE = "https://api.bgm.tv"
 TIMEOUT = 15
 USER_AGENT = "AnimeRenamer/0.1 (self-hosted media tool)"
@@ -204,6 +207,44 @@ def _year_of(text: str | None) -> int | None:
 
 def _poster(path: str | None) -> str:
     return f"{TMDB_IMAGE}{path}" if path else ""
+
+
+def _image_url(base: str, path: str | None) -> str:
+    text = str(path or "").strip()
+    if not text:
+        return ""
+    if text.startswith("http://") or text.startswith("https://"):
+        return text
+    return f"{base}{text}"
+
+
+def download_binary(url: str, timeout: int = 20) -> bytes:
+    """复用代理设置下载图片等二进制内容，失败时抛出中文 MetadataError。"""
+    target = str(url or "").strip()
+    if not target:
+        raise MetadataError("图片地址为空")
+    request = urllib.request.Request(
+        target,
+        headers={"User-Agent": USER_AGENT, "Accept": "image/*,*/*;q=0.8"},
+    )
+    proxy = _current_proxy()
+    try:
+        opener = _build_opener(proxy)
+        with opener.open(request, timeout=timeout) as response:
+            data = response.read()
+            if not data:
+                raise MetadataError("下载到的图片内容为空")
+            return data
+    except MetadataError:
+        raise
+    except urllib.error.HTTPError as exc:
+        raise MetadataError(f"下载图片失败（HTTP {exc.code}）") from exc
+    except urllib.error.URLError as exc:
+        raise MetadataError(f"下载图片网络失败：{_redact(str(exc.reason), proxy)}") from exc
+    except TimeoutError as exc:
+        raise MetadataError("下载图片超时") from exc
+    except OSError as exc:
+        raise MetadataError(f"下载图片失败：{_redact(str(exc), proxy)}") from exc
 
 
 def _short(text: str | None, length: int = 140) -> str:
@@ -464,3 +505,370 @@ def resolve_display_name(
     if original:
         return {**meta, "name": original, "name_source": "original"}
     return {**meta, "name": "", "name_source": ""}
+
+
+def _parse_tmdb_credits(credits: dict | None) -> tuple[list[dict], list[str], list[str]]:
+    data = credits if isinstance(credits, dict) else {}
+    actors: list[dict] = []
+    for person in (data.get("cast") or [])[:20]:
+        if not isinstance(person, dict) or not person.get("name"):
+            continue
+        actors.append(
+            {
+                "name": str(person.get("name") or "").strip(),
+                "role": str(person.get("character") or "").strip(),
+                "thumb": _image_url(TMDB_IMAGE, person.get("profile_path")),
+            }
+        )
+    directors: list[str] = []
+    writers: list[str] = []
+    for person in data.get("crew") or []:
+        if not isinstance(person, dict):
+            continue
+        job = str(person.get("job") or "").strip().lower()
+        person_name = str(person.get("name") or "").strip()
+        if not person_name:
+            continue
+        if job in ("director", "series director") and person_name not in directors:
+            directors.append(person_name)
+        elif job in ("writer", "screenplay", "story", "original story", "series composition") and person_name not in writers:
+            writers.append(person_name)
+    return actors, directors[:6], writers[:6]
+
+
+def fetch_tv_full(tv_id: int, api_key: str, language: str, seasons: list[int]) -> dict:
+    """拉取剧集完整元数据（用于本地刮削：完整简介、标签、演员、高清海报/背景图/季图/单集剧照）。"""
+    if not api_key:
+        raise MetadataError("请先在设置页填写 TMDB API Key")
+    headers = _tmdb_auth(api_key)
+    params = {
+        "language": language,
+        "append_to_response": "credits,external_ids",
+        **_tmdb_params(api_key),
+    }
+    detail = _get_json(f"{TMDB_BASE}/tv/{tv_id}", params, headers)
+    season_params = {"language": language, **_tmdb_params(api_key)}
+
+    episodes: dict[str, dict] = {}
+    season_map: dict[int, dict] = {}
+    for item in detail.get("seasons") or []:
+        if not isinstance(item, dict):
+            continue
+        snum = int(item.get("season_number") or 0)
+        season_map[snum] = {
+            "season_number": snum,
+            "name": str(item.get("name") or ""),
+            "overview": str(item.get("overview") or "").strip(),
+            "air_date": str(item.get("air_date") or ""),
+            "episode_count": int(item.get("episode_count") or 0),
+            "poster_url": _image_url(TMDB_IMAGE_POSTER, item.get("poster_path")),
+        }
+
+    season_numbers = sorted({int(number) for number in seasons if number is not None})[:12]
+    if not season_numbers:
+        season_numbers = [1]
+    for number in season_numbers:
+        try:
+            season = _get_json(f"{TMDB_BASE}/tv/{tv_id}/season/{number}", season_params, headers)
+        except MetadataError:
+            continue
+        if season.get("poster_path"):
+            entry = season_map.setdefault(
+                number,
+                {"season_number": number, "name": "", "overview": "", "air_date": "", "episode_count": 0},
+            )
+            entry["poster_url"] = _image_url(TMDB_IMAGE_POSTER, season.get("poster_path"))
+        for episode in season.get("episodes") or []:
+            if not isinstance(episode, dict):
+                continue
+            ep_num = int(episode.get("episode_number") or 0)
+            key = f"{number}:{ep_num}"
+            episodes[key] = {
+                "season": number,
+                "episode": ep_num,
+                "name": str(episode.get("name") or "").strip(),
+                "overview": str(episode.get("overview") or "").strip(),
+                "air_date": str(episode.get("air_date") or "").strip(),
+                "rating": float(episode.get("vote_average") or 0),
+                "votes": int(episode.get("vote_count") or 0),
+                "runtime": int(episode.get("runtime") or 0),
+                "still_url": _image_url(TMDB_IMAGE_STILL, episode.get("still_path")),
+            }
+
+    actors, directors, writers = _parse_tmdb_credits(detail.get("credits"))
+    ext = detail.get("external_ids") if isinstance(detail.get("external_ids"), dict) else {}
+    genres = [
+        str(item.get("name") or "").strip()
+        for item in detail.get("genres") or []
+        if isinstance(item, dict) and item.get("name")
+    ]
+    studios = [
+        str(item.get("name") or "").strip()
+        for item in detail.get("production_companies") or []
+        if isinstance(item, dict) and item.get("name")
+    ]
+    return {
+        "source": "tmdb",
+        "tmdb_id": int(detail["id"]),
+        "imdb_id": str(ext.get("imdb_id") or "").strip(),
+        "tvdb_id": str(ext.get("tvdb_id") or "").strip(),
+        "media_type": "tv",
+        "name": str(detail.get("name") or "").strip(),
+        "original_name": str(detail.get("original_name") or "").strip(),
+        "year": _year_of(detail.get("first_air_date")),
+        "premiered": str(detail.get("first_air_date") or "").strip(),
+        "status": str(detail.get("status") or "").strip(),
+        "tagline": str(detail.get("tagline") or "").strip(),
+        "overview": str(detail.get("overview") or "").strip(),
+        "rating": float(detail.get("vote_average") or 0),
+        "votes": int(detail.get("vote_count") or 0),
+        "genres": genres,
+        "tags": [],
+        "studios": studios,
+        "actors": actors,
+        "directors": directors,
+        "writers": writers,
+        "poster": _poster(detail.get("poster_path")),
+        "poster_url": _image_url(TMDB_IMAGE_POSTER, detail.get("poster_path")),
+        "fanart_url": _image_url(TMDB_IMAGE_BACKDROP, detail.get("backdrop_path")),
+        "seasons": list(season_map.values()),
+        "episodes": episodes,
+    }
+
+
+def fetch_movie_full(movie_id: int, api_key: str, language: str) -> dict:
+    """拉取电影/剧场版完整元数据（用于本地刮削）。"""
+    if not api_key:
+        raise MetadataError("请先在设置页填写 TMDB API Key")
+    headers = _tmdb_auth(api_key)
+    params = {
+        "language": language,
+        "append_to_response": "credits,external_ids",
+        **_tmdb_params(api_key),
+    }
+    detail = _get_json(f"{TMDB_BASE}/movie/{movie_id}", params, headers)
+    actors, directors, writers = _parse_tmdb_credits(detail.get("credits"))
+    ext = detail.get("external_ids") if isinstance(detail.get("external_ids"), dict) else {}
+    genres = [
+        str(item.get("name") or "").strip()
+        for item in detail.get("genres") or []
+        if isinstance(item, dict) and item.get("name")
+    ]
+    studios = [
+        str(item.get("name") or "").strip()
+        for item in detail.get("production_companies") or []
+        if isinstance(item, dict) and item.get("name")
+    ]
+    return {
+        "source": "tmdb",
+        "tmdb_id": int(detail["id"]),
+        "imdb_id": str(ext.get("imdb_id") or "").strip(),
+        "tvdb_id": "",
+        "media_type": "movie",
+        "name": str(detail.get("title") or "").strip(),
+        "original_name": str(detail.get("original_title") or "").strip(),
+        "year": _year_of(detail.get("release_date")),
+        "premiered": str(detail.get("release_date") or "").strip(),
+        "release_date": str(detail.get("release_date") or "").strip(),
+        "runtime": int(detail.get("runtime") or 0),
+        "status": str(detail.get("status") or "").strip(),
+        "tagline": str(detail.get("tagline") or "").strip(),
+        "overview": str(detail.get("overview") or "").strip(),
+        "rating": float(detail.get("vote_average") or 0),
+        "votes": int(detail.get("vote_count") or 0),
+        "genres": genres,
+        "tags": [],
+        "studios": studios,
+        "actors": actors,
+        "directors": directors,
+        "writers": writers,
+        "poster": _poster(detail.get("poster_path")),
+        "poster_url": _image_url(TMDB_IMAGE_POSTER, detail.get("poster_path")),
+        "fanart_url": _image_url(TMDB_IMAGE_BACKDROP, detail.get("backdrop_path")),
+        "seasons": [],
+        "episodes": {},
+    }
+
+
+def _bgm_infobox_values(infobox: list | None, keys: tuple[str, ...]) -> list[str]:
+    result: list[str] = []
+    if not isinstance(infobox, list):
+        return result
+    wanted = set(keys)
+    for item in infobox:
+        if not isinstance(item, dict):
+            continue
+        if str(item.get("key") or "").strip() not in wanted:
+            continue
+        val = item.get("value")
+        if isinstance(val, str):
+            for part in val.replace("、", ",").replace("/", ",").split(","):
+                text = part.strip()
+                if text and text not in result:
+                    result.append(text)
+        elif isinstance(val, list):
+            for sub in val:
+                text = str(sub.get("v") if isinstance(sub, dict) else sub or "").strip()
+                if text and text not in result:
+                    result.append(text)
+    return result
+
+
+def fetch_bangumi_subject(subject_id: int, token: str = "", include_episodes: bool = True) -> dict:
+    """拉取 Bangumi v0 条目详情 + 单集列表 + 主要角色声优。"""
+    headers = {"User-Agent": USER_AGENT, "Accept": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    detail = _get_json(f"{BG_BASE}/v0/subjects/{int(subject_id)}", None, headers)
+    images = detail.get("images") if isinstance(detail.get("images"), dict) else {}
+    rating_obj = detail.get("rating") if isinstance(detail.get("rating"), dict) else {}
+    platform = str(detail.get("platform") or "").strip()
+    media_type = "movie" if platform in ("剧场版", "电影") else "tv"
+
+    tags: list[str] = []
+    for item in (detail.get("tags") or [])[:12]:
+        if isinstance(item, dict) and item.get("name"):
+            tags.append(str(item["name"]).strip())
+
+    infobox = detail.get("infobox") if isinstance(detail.get("infobox"), list) else []
+    studios = _bgm_infobox_values(infobox, ("动画制作", "制作", "制作公司"))
+    directors = _bgm_infobox_values(infobox, ("导演", "监督", "总导演", "总监督"))
+    writers = _bgm_infobox_values(infobox, ("系列构成", "脚本", "原作"))
+
+    episodes: dict[str, dict] = {}
+    if include_episodes:
+        try:
+            ep_resp = _get_json(
+                f"{BG_BASE}/v0/episodes",
+                {"subject_id": str(int(subject_id)), "limit": "100", "offset": "0"},
+                headers,
+            )
+            for ep in ep_resp.get("data") or []:
+                if not isinstance(ep, dict):
+                    continue
+                ep_type = int(ep.get("type") or 0)  # 0=本篇 1=SP 2=OP 3=ED
+                sort_val = ep.get("sort") or ep.get("ep") or 0
+                try:
+                    ep_num = int(float(sort_val))
+                except (TypeError, ValueError):
+                    continue
+                if ep_num <= 0:
+                    continue
+                season_num = 0 if ep_type != 0 else 1
+                key = f"{season_num}:{ep_num}"
+                episodes[key] = {
+                    "season": season_num,
+                    "episode": ep_num,
+                    "name": str(ep.get("name_cn") or ep.get("name") or "").strip(),
+                    "original_name": str(ep.get("name") or "").strip(),
+                    "overview": str(ep.get("desc") or "").strip(),
+                    "air_date": str(ep.get("airdate") or "").strip(),
+                    "rating": 0.0,
+                    "votes": 0,
+                    "runtime": 0,
+                    "still_url": "",
+                }
+        except MetadataError:
+            pass
+
+    actors: list[dict] = []
+    try:
+        chars = _get_json(f"{BG_BASE}/v0/subjects/{int(subject_id)}/characters", None, headers)
+        if isinstance(chars, list):
+            for ch in chars[:16]:
+                if not isinstance(ch, dict):
+                    continue
+                role_name = str(ch.get("name") or "").strip()
+                cvs = ch.get("actors") or []
+                for cv in cvs[:1]:
+                    if not isinstance(cv, dict) or not cv.get("name"):
+                        continue
+                    cv_imgs = cv.get("images") if isinstance(cv.get("images"), dict) else {}
+                    actors.append(
+                        {
+                            "name": str(cv.get("name") or "").strip(),
+                            "role": role_name,
+                            "thumb": str(cv_imgs.get("medium") or cv_imgs.get("grid") or ""),
+                        }
+                    )
+    except MetadataError:
+        pass
+
+    name_cn = str(detail.get("name_cn") or "").strip()
+    name_orig = str(detail.get("name") or "").strip()
+    premiered = str(detail.get("date") or "").strip()
+    return {
+        "source": "bangumi",
+        "bangumi_id": int(detail.get("id") or subject_id),
+        "media_type": media_type,
+        "name": name_cn or name_orig,
+        "original_name": name_orig,
+        "year": _year_of(premiered),
+        "premiered": premiered,
+        "tagline": "",
+        "overview": str(detail.get("summary") or "").strip(),
+        "rating": float(rating_obj.get("score") or 0),
+        "votes": int(rating_obj.get("total") or 0),
+        "genres": ["动画"] if "动画" not in tags else [],
+        "tags": tags,
+        "studios": studios,
+        "actors": actors,
+        "directors": directors,
+        "writers": writers,
+        "poster": str(images.get("common") or images.get("large") or ""),
+        "poster_url": str(images.get("large") or images.get("common") or ""),
+        "fanart_url": "",
+        "seasons": [{"season_number": 1, "name": name_cn or name_orig, "episode_count": int(detail.get("eps") or 0)}],
+        "episodes": episodes,
+    }
+
+
+def resolve_tmdb_from_bangumi(bgm_meta: dict, api_key: str, language: str = "zh-CN") -> dict | None:
+    """用 Bangumi 条目信息在 TMDB 里找最匹配的对应条目（用于补分季和高清图）。"""
+    if not api_key or not isinstance(bgm_meta, dict):
+        return None
+    queries: list[str] = []
+    for candidate_q in (bgm_meta.get("original_name"), bgm_meta.get("name")):
+        text = str(candidate_q or "").strip()
+        if text and text not in queries:
+            queries.append(text)
+    if not queries:
+        return None
+
+    target_year = bgm_meta.get("year")
+    target_type = str(bgm_meta.get("media_type") or "tv")
+    best: dict | None = None
+    best_score = -1
+
+    for query in queries:
+        try:
+            candidates = search_tmdb(query, api_key, language)
+        except MetadataError:
+            continue
+        for item in candidates:
+            score = 0
+            c_name = str(item.get("name") or "").strip().lower()
+            c_orig = str(item.get("original_name") or "").strip().lower()
+            q_low = query.lower()
+            if c_name == q_low or c_orig == q_low:
+                score += 6
+            elif q_low in c_name or q_low in c_orig or (c_name and c_name in q_low):
+                score += 3
+            if str(item.get("media_type") or "") == target_type:
+                score += 2
+            c_year = item.get("year")
+            if target_year and c_year:
+                diff = abs(int(target_year) - int(c_year))
+                if diff == 0:
+                    score += 3
+                elif diff <= 1:
+                    score += 1
+                else:
+                    score -= 1
+            if score > best_score:
+                best_score = score
+                best = item
+        if best_score >= 9:
+            break
+
+    return best if best is not None and best_score >= 5 else None

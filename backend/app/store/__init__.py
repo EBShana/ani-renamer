@@ -33,6 +33,12 @@ from .groups import (
     update_group,
     validate_group_payload,
 )
+from .integration import (
+    create_integration_job,
+    get_integration_job,
+    list_integration_jobs,
+    update_integration_job,
+)
 from .memory import (
     ALIASES_VERSION,
     ASSIGNMENTS_VERSION,

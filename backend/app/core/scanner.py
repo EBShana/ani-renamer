@@ -329,3 +329,130 @@ def scan_groups(
         "ignored_dirs": all_ignored,
         "markers_written": markers_written,
     }
+
+
+def scan_target_path(
+    target_path: Path,
+    group: dict,
+    media_root: Path,
+    settings: dict,
+    rules: list[Rule],
+    patterns: list[dict] | None = None,
+) -> dict:
+    """定向扫描单个文件或单个子目录（外部联动专用，不扫整个源目录）。
+
+    - target_path 必须在 media_root 与 group["source"] 之内；
+    - 传入单个视频文件时，会自动带出同目录下同主名的伴随字幕文件；
+    - 返回结构与 scan_groups 完全一致，可直接复用预览、执行、撤销与刮削逻辑。
+    """
+    source_root = Path(group["source"]).expanduser().resolve()
+    resolved_target = target_path.expanduser().resolve()
+    if not resolved_target.exists():
+        raise ScanError(f"指定路径不存在：{target_path}")
+    if not is_under(resolved_target, media_root):
+        raise ScanError(f"指定路径不在媒体根目录内：{target_path}")
+    if not is_under(resolved_target, source_root):
+        raise ScanError(f"指定路径不在目录组源目录内：{target_path}")
+
+    try:
+        limit = int(settings.get("parse.max_files") or MAX_FILES)
+    except (TypeError, ValueError):
+        limit = MAX_FILES
+    limit = max(1, min(limit, 100000))
+
+    ctx = _Context(settings, source_root, str(group["id"]), _target_excludes(group, media_root))
+    ctx.limit = limit
+
+    if resolved_target.is_file():
+        try:
+            st = resolved_target.stat()
+            ctx.found.append((resolved_target, st.st_size))
+        except OSError as exc:
+            raise ScanError(f"无法读取文件：{target_path}") from exc
+        # 单文件入库时顺带带上同目录同主名（或主名.zh-Hans 等语言后缀）的字幕文件
+        if category_for(resolved_target.suffix) == "video":
+            stem_lower = resolved_target.stem.lower()
+            try:
+                for sibling in sorted(resolved_target.parent.iterdir(), key=lambda p: p.name.lower()):
+                    if sibling == resolved_target or not sibling.is_file():
+                        continue
+                    if category_for(sibling.suffix) != "subtitle":
+                        continue
+                    sib_stem = sibling.stem.lower()
+                    if sib_stem == stem_lower or sib_stem.startswith(stem_lower + "."):
+                        try:
+                            ctx.found.append((sibling, sibling.stat().st_size))
+                        except OSError:
+                            continue
+            except OSError:
+                pass
+    elif resolved_target.is_dir():
+        _walk(resolved_target, ctx)
+    else:
+        raise ScanError(f"不支持的路径类型：{target_path}")
+
+    files: list[dict] = []
+    category_counts = {key: 0 for key in CATEGORY_ORDER}
+    seen: set[Path] = set()
+    index = 0
+    for path, size in ctx.found:
+        if path in seen or index >= limit:
+            continue
+        seen.add(path)
+        category = category_for(path.suffix)
+        try:
+            if category == "video":
+                row = parse_file(source_root, path, settings, rules, size)
+            else:
+                row = parse_asset(source_root, path, settings, rules, category, size)
+        except (OSError, ValueError):
+            continue
+        special_folder = ctx.special_videos.get(path, "")
+        if special_folder:
+            row["special_folder"] = special_folder
+        row["id"] = f"f{index:04d}"
+        row["group_id"] = str(group["id"])
+        index += 1
+        files.append(row)
+        category_counts[category] = category_counts.get(category, 0) + 1
+
+    renumber_specials(files, settings)
+    if patterns:
+        prepared = prepare_patterns(patterns)
+        for row in files:
+            annotate_pattern(row, prepared)
+
+    stats: dict[str, int] = {
+        "total": len(files),
+        "episode": 0,
+        "special": 0,
+        "movie": 0,
+        "unknown": 0,
+        "collection": 0,
+    }
+    stats.update(category_counts)
+    for row in files:
+        if row["category"] != "video":
+            continue
+        if row.get("collection"):
+            stats["collection"] += 1
+        stats[row["kind"] if row["kind"] in ("episode", "special", "movie") else "unknown"] += 1
+
+    return {
+        "root": str(media_root),
+        "groups": [
+            {
+                "id": str(group["id"]),
+                "name": str(group.get("name") or ""),
+                "source": str(group["source"]),
+                "target": str(group.get("target") or group["source"]),
+            }
+        ],
+        "sources": [str(resolved_target)],
+        "files": files,
+        "stats": stats,
+        "truncated": len(ctx.found) >= limit,
+        "max_files": limit,
+        "ignored_dirs": ctx.ignored,
+        "markers_written": ctx.markers_written,
+    }

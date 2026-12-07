@@ -92,6 +92,7 @@ const historyColumns = (
   onContinue: (id: string) => void,
   onCancel: (id: string) => void,
   onResolve: (id: string) => void,
+  onScrape: (id: string) => void,
 ): ColumnsType<OperationRecord> => [
   {
     title: "时间",
@@ -102,8 +103,13 @@ const historyColumns = (
   {
     title: "类型",
     dataIndex: "kind",
-    width: 80,
-    render: (value: string) => (value === "undo" ? <Tag>撤销</Tag> : <Tag color="blue">执行</Tag>),
+    width: 118,
+    render: (value: string, record) => (
+      <Space size={4} wrap>
+        {value === "undo" ? <Tag>撤销</Tag> : <Tag color="blue">执行</Tag>}
+        {record.summary?.transfer_mode === "hardlink" && <Tag color="cyan">硬链接</Tag>}
+      </Space>
+    ),
   },
   {
     title: "预设",
@@ -114,10 +120,20 @@ const historyColumns = (
   {
     title: "结果",
     dataIndex: "summary",
-    render: (value: OperationRecord["summary"]) =>
-      `成功 ${value.done ?? 0} · 跳过 ${value.skipped ?? 0} · 失败 ${value.failed ?? 0} · 冲突 ${
-        value.conflict ?? 0
-      }`,
+    render: (value: OperationRecord["summary"]) => (
+      <Space size={6} wrap>
+        <span>
+          {`成功 ${value.done ?? 0} · 跳过 ${value.skipped ?? 0} · 失败 ${value.failed ?? 0} · 冲突 ${
+            value.conflict ?? 0
+          }`}
+        </span>
+        {value.scrape && (
+          <Tag color={value.scrape.failed > 0 ? "orange" : "purple"} style={{ marginInlineEnd: 0 }}>
+            {`刮削 NFO ${value.scrape.nfo_written} · 图 ${value.scrape.images_downloaded}`}
+          </Tag>
+        )}
+      </Space>
+    ),
   },
   {
     title: "状态",
@@ -197,6 +213,11 @@ const historyColumns = (
           {resumable && (
             <Button size="small" loading={busy === value} onClick={() => onResume(value)}>
               续跑
+            </Button>
+          )}
+          {undoable && (
+            <Button size="small" loading={busy === value} onClick={() => onScrape(value)}>
+              刮削
             </Button>
           )}
           {undoable && (
@@ -1153,6 +1174,30 @@ export default function TemplatePage({
     [previewEntries, activeCheckedSet],
   );
 
+  const handleScrape = async (operationId: string) => {
+    setUndoing(operationId);
+    try {
+      const result = await api.scrapeOperation(operationId);
+      const s = result.scrape;
+      if (s.works_scraped === 0 && s.failed === 0) {
+        message.info("没有可刮削的已匹配视频条目（请确认作品已关联 TMDB 或 Bangumi ID）");
+      } else if (s.failed > 0) {
+        message.warning(
+          `刮削完成：NFO ${s.nfo_written} 个，图片 ${s.images_downloaded} 张，失败 ${s.failed} 项`,
+        );
+      } else {
+        message.success(
+          `刮削完成：${s.works_scraped} 部作品，写入 NFO ${s.nfo_written} 个，下载图片 ${s.images_downloaded} 张`,
+        );
+      }
+      await loadHistory();
+    } catch (error) {
+      message.error(`刮削失败：${(error as Error).message}`);
+    } finally {
+      setUndoing("");
+    }
+  };
+
   const openAutoExecute = () => {
     if (!scan) {
       message.warning("请先在「扫描」页扫描真实文件，内置示例不能执行");
@@ -1496,6 +1541,25 @@ export default function TemplatePage({
                       去扫描真实文件
                     </Button>
                   )}
+                  <Tooltip title="硬链接会在目标目录创建新文件名并保留源文件继续做种，不占双倍空间">
+                    <Segmented
+                      size="small"
+                      value={String(configValues["execution.transfer_mode"] ?? "move")}
+                      onChange={(value) => updateConfig({ "execution.transfer_mode": String(value) })}
+                      options={[
+                        { label: "移动", value: "move" },
+                        { label: "硬链接", value: "hardlink" },
+                      ]}
+                    />
+                  </Tooltip>
+                  <Tooltip title="执行完成后自动生成 NFO 并下载海报/背景图/季海报/剧照">
+                    <Checkbox
+                      checked={Boolean(configValues["scraper.enabled"])}
+                      onChange={(event) => updateConfig({ "scraper.enabled": event.target.checked })}
+                    >
+                      自动刮削
+                    </Checkbox>
+                  </Tooltip>
                   <Tooltip title="先看四项门槛，全绿才能授权；每次授权只能用一次">
                     <Button
                       size="small"
@@ -1835,6 +1899,7 @@ export default function TemplatePage({
               handleContinue,
               handleCancel,
               (id) => void openConflicts(id),
+              (id) => void handleScrape(id),
             )}
             expandable={{
               expandedRowRender: (record) => {

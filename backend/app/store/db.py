@@ -142,6 +142,28 @@ CREATE INDEX IF NOT EXISTS idx_operations_scan_kind ON operations(scan_id, kind,
 CREATE INDEX IF NOT EXISTS idx_operations_status_created ON operations(status, created_at);
 CREATE INDEX IF NOT EXISTS idx_runs_status_updated ON runs(status, updated_at);
 CREATE INDEX IF NOT EXISTS idx_scans_created ON scans(created_at);
+CREATE TABLE IF NOT EXISTS integration_jobs (
+    id TEXT PRIMARY KEY,
+    external_ref TEXT NOT NULL DEFAULT '',
+    source_path TEXT NOT NULL DEFAULT '',
+    id_type TEXT NOT NULL DEFAULT 'tmdb',
+    work_id TEXT NOT NULL DEFAULT '',
+    tmdb_id INTEGER,
+    bangumi_id INTEGER,
+    work_title TEXT NOT NULL DEFAULT '',
+    media_type TEXT NOT NULL DEFAULT 'tv',
+    season INTEGER,
+    transfer_mode TEXT NOT NULL DEFAULT 'move',
+    scrape INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'queued',
+    scan_id TEXT NOT NULL DEFAULT '',
+    operation_id TEXT NOT NULL DEFAULT '',
+    message TEXT NOT NULL DEFAULT '',
+    summary TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_integration_jobs_created ON integration_jobs(created_at);
 """
 
 PRESETS_FILE = CONFIG_DIR / "presets.json"

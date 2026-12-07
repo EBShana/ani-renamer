@@ -61,7 +61,7 @@ SETTING_GROUPS: list[tuple[str, str]] = [
     ("language", "语言（全局）"),
     ("providers", "元数据源与 AI"),
     ("execution", "执行"),
-    ("scraper", "刮削（预留）"),
+    ("scraper", "刮削"),
 ]
 
 SETTING_SPECS: list[SettingSpec] = [
@@ -338,6 +338,20 @@ SETTING_SPECS: list[SettingSpec] = [
         ("skip", "overwrite", "suffix"),
     ),
     SettingSpec(
+        "execution.transfer_mode",
+        "整理方式（移动 / 硬链接）",
+        "select",
+        "move",
+        "execution",
+        "move=把源文件移动到目标目录；hardlink=创建硬链接（源目录保留原文件继续做种，目标目录生成新文件，不占双倍空间；"
+        "要求源和目标在同一磁盘/文件系统，且不会删除源文件或源空目录）。",
+        ("move", "hardlink"),
+        option_labels=(
+            "移动文件（默认）",
+            "硬链接（保留源文件继续做种）",
+        ),
+    ),
+    SettingSpec(
         "execution.keep_empty_dirs",
         "保留空目录",
         "bool",
@@ -458,11 +472,73 @@ SETTING_SPECS: list[SettingSpec] = [
     ),
     SettingSpec(
         "scraper.enabled",
-        "启用刮削（预留）",
+        "执行后自动刮削（NFO 与图片）",
         "bool",
         False,
         "scraper",
-        "M4 功能，当前版本不生效",
+        "开启后，重命名或硬链接完成时会自动在目标目录生成 NFO 文件并下载海报、背景图、季海报和单集剧照。",
+    ),
+    SettingSpec(
+        "scraper.metadata_source",
+        "刮削文字信息源",
+        "select",
+        "hybrid",
+        "scraper",
+        "图片和分季结构默认优先取 TMDB；这里控制简介、单集标题、标签、评分等文字信息的优先级。",
+        ("hybrid", "tmdb", "bangumi"),
+        option_labels=(
+            "混合补全（TMDB 主 + Bangumi 补中文，推荐）",
+            "纯 TMDB",
+            "Bangumi 优先（TMDB 补分季与图片）",
+        ),
+    ),
+    SettingSpec(
+        "scraper.write_nfo",
+        "生成 NFO 元数据文件",
+        "bool",
+        True,
+        "scraper",
+        "生成 tvshow.nfo、movie.nfo 及每集 .nfo，兼容 Jellyfin / Emby / Kodi。",
+    ),
+    SettingSpec(
+        "scraper.download_poster",
+        "下载主海报（poster.jpg）",
+        "bool",
+        True,
+        "scraper",
+        "优先从 TMDB 下载高清竖版海报，缺失时用 Bangumi 封面兜底。",
+    ),
+    SettingSpec(
+        "scraper.download_fanart",
+        "下载背景图（fanart.jpg）",
+        "bool",
+        True,
+        "scraper",
+        "从 TMDB 下载 16:9 横版背景壁纸。",
+    ),
+    SettingSpec(
+        "scraper.download_season_poster",
+        "下载季海报（seasonXX-poster.jpg）",
+        "bool",
+        True,
+        "scraper",
+        "为每季下载对应竖版海报（特典季保存为 season-specials-poster.jpg）。",
+    ),
+    SettingSpec(
+        "scraper.download_episode_thumb",
+        "下载单集剧照（-thumb.jpg）",
+        "bool",
+        True,
+        "scraper",
+        "从 TMDB 下载每一集的预览剧照。",
+    ),
+    SettingSpec(
+        "scraper.overwrite_existing",
+        "覆盖已有刮削文件",
+        "bool",
+        False,
+        "scraper",
+        "默认关闭：目标目录里已存在的 NFO 或图片会直接跳过，避免覆盖手工修改。",
     ),
 ]
 
@@ -601,6 +677,7 @@ WORKFLOW_PRESET_OPTION_KEYS: dict[str, str] = {
     "min_title_length": "parse.min_title_length",
     "max_files": "parse.max_files",
     "conflict_policy": "execution.conflict_policy",
+    "transfer_mode": "execution.transfer_mode",
     "keep_empty_dirs": "execution.keep_empty_dirs",
     "asset_policy": "execution.asset_policy",
     "batch_size": "execution.batch_size",
@@ -608,6 +685,13 @@ WORKFLOW_PRESET_OPTION_KEYS: dict[str, str] = {
     "retry_times": "execution.retry_times",
     "retry_backoff_seconds": "execution.retry_backoff_seconds",
     "scraper_enabled": "scraper.enabled",
+    "scraper_metadata_source": "scraper.metadata_source",
+    "scraper_write_nfo": "scraper.write_nfo",
+    "scraper_download_poster": "scraper.download_poster",
+    "scraper_download_fanart": "scraper.download_fanart",
+    "scraper_download_season_poster": "scraper.download_season_poster",
+    "scraper_download_episode_thumb": "scraper.download_episode_thumb",
+    "scraper_overwrite_existing": "scraper.overwrite_existing",
 }
 
 # 旧版单层预设的完整键表：只用于读取 v6 及更早的快照和导入旧文件，
@@ -802,12 +886,43 @@ def write_auth_hash(password_hash: str | None) -> None:
     with _lock:
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
         raw = _read_raw_config()
-        auth = raw.get("auth") if isinstance(raw.get("auth"), dict) else {}
+        auth = dict(raw.get("auth")) if isinstance(raw.get("auth"), dict) else {}
         if password_hash:
             auth["password_hash"] = password_hash
             raw["auth"] = auth
         else:
-            raw.pop("auth", None)
+            auth.pop("password_hash", None)
+            if auth:
+                raw["auth"] = auth
+            else:
+                raw.pop("auth", None)
+        raw.setdefault("version", CONFIG_VERSION)
+        _write_config_atomic(raw)
+
+
+def read_api_key() -> str:
+    """外部联动专用 API Key；存在 settings.json 的 auth.api_key，不随预设导出。"""
+    raw = _read_raw_config()
+    auth = raw.get("auth") if isinstance(raw.get("auth"), dict) else {}
+    return str(auth.get("api_key") or "")
+
+
+def write_api_key(api_key: str | None) -> None:
+    """写入或清除外部联动 API Key（None / 空字符串表示关闭独立密钥校验）。"""
+    with _lock:
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        raw = _read_raw_config()
+        auth = dict(raw.get("auth")) if isinstance(raw.get("auth"), dict) else {}
+        cleaned = str(api_key or "").strip()
+        if cleaned:
+            auth["api_key"] = cleaned
+            raw["auth"] = auth
+        else:
+            auth.pop("api_key", None)
+            if auth:
+                raw["auth"] = auth
+            else:
+                raw.pop("auth", None)
         raw.setdefault("version", CONFIG_VERSION)
         _write_config_atomic(raw)
 

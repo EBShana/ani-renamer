@@ -15,6 +15,7 @@ from ..core.executor import (
     execute_rows,
     find_existing,
     normalize_policy,
+    normalize_transfer_mode,
     suffix_target,
     undo_items,
     validate_conflict_choices,
@@ -30,6 +31,7 @@ from ..core.preview import KINDS, build_preview, load_preset
 from ..core.preflight import check_execution
 from ..core.rescan import light_recheck
 from ..core.scan_store import get_scan, save_scan
+from ..core.scraper import cleanup_scraped_files, scrape_operation
 from ..store import (
     active_operation,
     claim_run,
@@ -88,6 +90,8 @@ class ExecuteRequest(BaseModel):
     limit: int = 0
     dry_run: bool = False
     conflict_policy: str | None = None
+    transfer_mode: str | None = None
+    scrape: bool | None = None
     keep_empty_dirs: bool | None = None
     # 预检发现风险时，前端让用户确认后再带这个标记重发一次
     confirm_risks: bool = False
@@ -206,6 +210,11 @@ def execute(payload: ExecuteRequest) -> dict:
     # 第 6 步：第一轮执行一律不覆盖，遇到目标已存在就标记“冲突，待处理”继续往下跑；
     # 全部批次结束后由用户在冲突面板里统一选择处理方式。
     policy = "skip"
+    transfer_mode = normalize_transfer_mode(
+        payload.transfer_mode
+        if payload.transfer_mode is not None
+        else settings.get("execution.transfer_mode", "move")
+    )
     keep_empty_dirs = (
         payload.keep_empty_dirs
         if payload.keep_empty_dirs is not None
@@ -214,13 +223,20 @@ def execute(payload: ExecuteRequest) -> dict:
 
     if payload.dry_run:
         rows = execute_rows(
-            preview_data["rows"], groups, media_root, policy, keep_empty_dirs, True
+            preview_data["rows"],
+            groups,
+            media_root,
+            policy,
+            keep_empty_dirs,
+            True,
+            transfer_mode=transfer_mode,
         )
         return {
             "preset_id": preset["id"],
             "preset_name": preset["name"],
             "dry_run": True,
             "conflict_policy": policy,
+            "transfer_mode": transfer_mode,
             "keep_empty_dirs": keep_empty_dirs,
             "counts": _counts(rows),
             "operation_id": None,
@@ -234,6 +250,7 @@ def execute(payload: ExecuteRequest) -> dict:
             "preset_name": preset["name"],
             "dry_run": False,
             "conflict_policy": policy,
+            "transfer_mode": transfer_mode,
             "keep_empty_dirs": keep_empty_dirs,
             "operation_id": None,
             "status": "done",
@@ -250,6 +267,7 @@ def execute(payload: ExecuteRequest) -> dict:
             "preset_name": preset["name"],
             "dry_run": False,
             "conflict_policy": policy,
+            "transfer_mode": transfer_mode,
             "keep_empty_dirs": keep_empty_dirs,
             "operation_id": None,
             "needs_confirmation": True,
@@ -258,6 +276,7 @@ def execute(payload: ExecuteRequest) -> dict:
             "risks": risks,
         }
 
+    extra_summary = {"scrape_requested": payload.scrape} if payload.scrape is not None else None
     operation_id, batch_count = create_operation(
         scan_id=payload.scan_id,
         preset_id=preset["id"],
@@ -265,6 +284,8 @@ def execute(payload: ExecuteRequest) -> dict:
         items=plan,
         groups=groups,
         policy=policy,
+        transfer_mode=transfer_mode,
+        extra_summary=extra_summary,
     )
     run_id = ""
     if payload.scan_id:
@@ -285,7 +306,7 @@ def execute(payload: ExecuteRequest) -> dict:
                 },
             },
         )
-    if not manager.start(operation_id, policy, keep_empty_dirs):
+    if not manager.start(operation_id, policy, keep_empty_dirs, transfer_mode):
         if run_id:
             release_run(run_id, operation_id)
         set_operation_status(operation_id, "interrupted")
@@ -295,6 +316,7 @@ def execute(payload: ExecuteRequest) -> dict:
         "preset_name": preset["name"],
         "dry_run": False,
         "conflict_policy": policy,
+        "transfer_mode": transfer_mode,
         "keep_empty_dirs": keep_empty_dirs,
         "operation_id": operation_id,
         "status": "queued",
@@ -724,6 +746,43 @@ def history_detail(operation_id: str) -> dict:
     return operation
 
 
+@router.post("/history/{operation_id}/scrape")
+def scrape_history(operation_id: str) -> dict:
+    """对已完成/部分完成的执行记录手工触发一次本地刮削（生成 NFO + 下载图片）。"""
+    operation = get_operation(operation_id)
+    if operation is None:
+        raise HTTPException(status_code=404, detail="记录不存在")
+    if operation["kind"] != "execute":
+        raise HTTPException(status_code=400, detail="只有执行记录可以刮削")
+    if operation["status"] in ("queued", "running", "paused"):
+        raise HTTPException(status_code=400, detail="任务还在进行中，请等执行完成后再刮削")
+    if operation["status"] == "undone":
+        raise HTTPException(status_code=400, detail="该记录已撤销，无法刮削")
+
+    scan_id = str(operation.get("scan_id") or "")
+    scan = get_scan(scan_id) if scan_id else None
+    settings = load_settings()
+    result = scrape_operation(operation, scan, settings, get_media_root())
+    summary = operation.get("summary") or {}
+    known_scraped = list(summary.get("scraped_files") or [])
+    for fpath in result.get("files_written") or []:
+        if fpath not in known_scraped:
+            known_scraped.append(fpath)
+    scrape_summary = {
+        "works_scraped": result["works_scraped"],
+        "nfo_written": result["nfo_written"],
+        "images_downloaded": result["images_downloaded"],
+        "skipped": result["skipped"],
+        "failed": result["failed"],
+        "errors": (result.get("errors") or [])[:10],
+    }
+    update_operation_summary(
+        operation_id,
+        {"scrape": scrape_summary, "scraped_files": known_scraped},
+    )
+    return {"operation_id": operation_id, "scrape": scrape_summary}
+
+
 @router.post("/history/{operation_id}/undo")
 def undo(operation_id: str, payload: UndoRequest | None = None) -> dict:
     operation = get_operation(operation_id)
@@ -751,10 +810,18 @@ def undo(operation_id: str, payload: UndoRequest | None = None) -> dict:
     )
 
     groups = _groups_of_operation(operation)
-    # 撤销前先清掉执行阶段写下的标记：文件夹整体移动时标记在目录里，
-    # 若等移回去再删会跟着目录跑回源目录。
+    transfer_mode = normalize_transfer_mode(
+        (operation.get("summary") or {}).get("transfer_mode")
+    )
+    # 撤销前先清掉执行阶段写下的标记与自动生成的刮削文件：
+    # 文件夹整体移动时标记在目录里，若等移回去再删会跟着目录跑回源目录。
     cleanup_written_markers(
         [str(item) for item in (operation.get("summary") or {}).get("written_markers") or []],
+        groups,
+        get_media_root(),
+    )
+    cleanup_scraped_files(
+        [str(item) for item in (operation.get("summary") or {}).get("scraped_files") or []],
         groups,
         get_media_root(),
     )
@@ -764,6 +831,7 @@ def undo(operation_id: str, payload: UndoRequest | None = None) -> dict:
         get_media_root(),
         keep_empty_dirs,
         low_io=bool(load_settings().get("execution.network_drive_mode")),
+        transfer_mode=transfer_mode,
     )
     counts = _counts(results)
 
@@ -779,6 +847,7 @@ def undo(operation_id: str, payload: UndoRequest | None = None) -> dict:
                 "skipped": counts["skipped"],
                 "failed": counts["failed"],
                 "source_operation": operation_id,
+                "transfer_mode": transfer_mode,
                 "groups": groups,
             },
             items=results,

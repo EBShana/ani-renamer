@@ -17,6 +17,7 @@ from .api import (
     routes_execute,
     routes_groups,
     routes_identify,
+    routes_integration,
     routes_match,
     routes_meta,
     routes_presets,
@@ -68,10 +69,12 @@ async def require_login(request, call_next):
         or request.method == "OPTIONS"
     )
     if not exempt and auth.password_enabled():
-        if not auth.is_authenticated(request.cookies.get(auth.COOKIE_NAME)):
+        cookie_ok = auth.is_authenticated(request.cookies.get(auth.COOKIE_NAME))
+        api_key_ok = auth.verify_api_key(auth.extract_api_key(request.headers))
+        if not cookie_ok and not api_key_ok:
             return JSONResponse(
                 status_code=401,
-                content={"detail": "访问密码已开启，请先登录"},
+                content={"detail": "访问密码已开启，请先登录或传入有效的 X-API-Key"},
             )
     return await call_next(request)
 
@@ -88,6 +91,7 @@ app.include_router(routes_match.router, prefix="/api", tags=["match"])
 app.include_router(routes_execute.router, prefix="/api", tags=["execute"])
 app.include_router(routes_runs.router, prefix="/api", tags=["runs"])
 app.include_router(routes_auto.router, prefix="/api", tags=["auto"])
+app.include_router(routes_integration.router, prefix="/api", tags=["integration"])
 
 
 @app.exception_handler(Exception)

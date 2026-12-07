@@ -524,9 +524,24 @@ export const api = {
     limit?: number;
     dry_run?: boolean;
     conflict_policy?: "skip" | "overwrite" | "suffix";
+    transfer_mode?: "move" | "hardlink";
+    scrape?: boolean;
     keep_empty_dirs?: boolean;
     confirm_risks?: boolean;
   }) => request<ExecuteResponse>("/execute", { method: "POST", body: JSON.stringify(payload) }),
+
+  scrapeOperation: (operationId: string) =>
+    request<{
+      operation_id: string;
+      scrape: {
+        works_scraped: number;
+        nfo_written: number;
+        images_downloaded: number;
+        skipped: number;
+        failed: number;
+        errors?: string[];
+      };
+    }>(`/history/${operationId}/scrape`, { method: "POST" }),
 
   history: (limit = 20) =>
     request<{ operations: OperationRecord[]; active_operation_id?: string | null }>(
@@ -685,4 +700,20 @@ export const api = {
 
   browse: (path?: string) =>
     request<BrowseResult>(`/browse${path ? `?path=${encodeURIComponent(path)}` : ""}`),
+
+  integrationApiKey: () =>
+    request<import("./types").IntegrationApiKeyStatus>("/integration/api-key"),
+
+  rotateIntegrationApiKey: () =>
+    request<import("./types").IntegrationApiKeyStatus>("/integration/api-key/rotate", {
+      method: "POST",
+    }),
+
+  deleteIntegrationApiKey: () =>
+    request<import("./types").IntegrationApiKeyStatus>("/integration/api-key", {
+      method: "DELETE",
+    }),
+
+  integrationJobs: (limit = 20) =>
+    request<{ jobs: import("./types").IntegrationJob[] }>(`/integration/jobs?limit=${limit}`),
 };

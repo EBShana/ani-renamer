@@ -1,0 +1,716 @@
+"""本地刮削模块：生成 Jellyfin / Emby / Kodi 标准 NFO 与下载海报/背景图/季海报/单集剧照。
+
+文字信息支持三种策略（设置项 scraper.metadata_source）：
+- hybrid（默认推荐）：TMDB 做骨架和图源；如果关联了 Bangumi 条目，自动补齐中文简介、
+  单集中文标题、二次元标签与声优，同时在 NFO 中保留 TMDB ID 与 Bangumi ID。
+- tmdb：全部以 TMDB 为准。
+- bangumi：文字（简介、单集名、评分、标签、声优/制作公司）优先用 Bangumi，
+  TMDB 负责补齐分季结构和高清图片。
+"""
+
+from __future__ import annotations
+
+import re
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from typing import Any, Callable
+
+from .executor import is_within
+from .lexicon import SPECIAL_SEASON_FOLDER_NAMES
+from .metadata import (
+    MetadataError,
+    download_binary,
+    fetch_bangumi_subject,
+    fetch_movie_full,
+    fetch_tv_full,
+    name_language_order,
+    resolve_display_name,
+    resolve_tmdb_from_bangumi,
+)
+
+METADATA_SOURCES = ("hybrid", "tmdb", "bangumi")
+_SEASON_DIR_RE = re.compile(r"^(?:season\s*\d+|s\d{1,2}|specials?)$", re.IGNORECASE)
+_HAS_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+
+
+def normalize_metadata_source(value: object) -> str:
+    text = str(value or "").strip().lower()
+    return text if text in METADATA_SOURCES else "hybrid"
+
+
+def _has_cjk(text: str) -> bool:
+    return bool(_HAS_CJK_RE.search(text or ""))
+
+
+def _merge_episode(
+    tmdb_ep: dict | None,
+    bgm_ep: dict | None,
+    mode: str,
+) -> dict:
+    """合并单集信息；图片（still_url）始终优先取 TMDB。"""
+    t = tmdb_ep or {}
+    b = bgm_ep or {}
+    if mode == "tmdb":
+        return dict(t)
+    if mode == "bangumi":
+        return {
+            "season": t.get("season", b.get("season")),
+            "episode": t.get("episode", b.get("episode")),
+            "name": b.get("name") or t.get("name") or "",
+            "overview": b.get("overview") or t.get("overview") or "",
+            "air_date": b.get("air_date") or t.get("air_date") or "",
+            "rating": t.get("rating") or b.get("rating") or 0.0,
+            "votes": t.get("votes") or b.get("votes") or 0,
+            "runtime": t.get("runtime") or b.get("runtime") or 0,
+            "still_url": t.get("still_url") or b.get("still_url") or "",
+        }
+    # hybrid：TMDB 缺中文标题或简介时用 Bangumi 补齐
+    t_name = str(t.get("name") or "").strip()
+    b_name = str(b.get("name") or "").strip()
+    t_ov = str(t.get("overview") or "").strip()
+    b_ov = str(b.get("overview") or "").strip()
+    name = t_name if (t_name and (_has_cjk(t_name) or not b_name)) else (b_name or t_name)
+    overview = t_ov if (t_ov and (_has_cjk(t_ov) or not b_ov)) else (b_ov or t_ov)
+    return {
+        "season": t.get("season", b.get("season")),
+        "episode": t.get("episode", b.get("episode")),
+        "name": name,
+        "overview": overview,
+        "air_date": t.get("air_date") or b.get("air_date") or "",
+        "rating": t.get("rating") or b.get("rating") or 0.0,
+        "votes": t.get("votes") or b.get("votes") or 0,
+        "runtime": t.get("runtime") or b.get("runtime") or 0,
+        "still_url": t.get("still_url") or b.get("still_url") or "",
+    }
+
+
+def merge_metadata(
+    tmdb_meta: dict | None,
+    bgm_meta: dict | None,
+    source_mode: str = "hybrid",
+    season_for_bgm: int | None = None,
+) -> dict:
+    """按选定策略合并 TMDB 与 Bangumi 元数据。
+
+    图片源始终以 TMDB 为主力（主海报、背景图、季海报、剧照），TMDB 缺图时才用 Bangumi 封面兜底。
+    Bangumi 单集没有多季概念（默认写在 1:ep），如果传入了 season_for_bgm（如第 2 季），
+    会把 Bangumi 的本篇单集映射到该季号上，方便精准补全多季作品的单集标题与简介。
+    """
+    mode = normalize_metadata_source(source_mode)
+    if tmdb_meta is None and bgm_meta is None:
+        return {}
+    if tmdb_meta is None:
+        return dict(bgm_meta or {})
+    if bgm_meta is None or mode == "tmdb":
+        result = dict(tmdb_meta)
+        if bgm_meta and bgm_meta.get("bangumi_id"):
+            result["bangumi_id"] = bgm_meta["bangumi_id"]
+        return result
+
+    t = tmdb_meta
+    b = bgm_meta
+
+    # 把 Bangumi 单集索引映射到对应季号
+    bgm_eps_mapped: dict[str, dict] = {}
+    target_season = int(season_for_bgm) if season_for_bgm is not None else 1
+    for key, ep in (b.get("episodes") or {}).items():
+        if not isinstance(ep, dict):
+            continue
+        s_str, _, e_str = str(key).partition(":")
+        try:
+            s_num = int(s_str)
+            e_num = int(e_str)
+        except ValueError:
+            continue
+        mapped_s = 0 if s_num == 0 else target_season
+        bgm_eps_mapped[f"{mapped_s}:{e_num}"] = {**ep, "season": mapped_s, "episode": e_num}
+
+    all_ep_keys = set((t.get("episodes") or {}).keys()) | set(bgm_eps_mapped.keys())
+    merged_eps = {
+        key: _merge_episode((t.get("episodes") or {}).get(key), bgm_eps_mapped.get(key), mode)
+        for key in all_ep_keys
+    }
+
+    # 季列表以 TMDB 为骨架；缺季海报时如果刚好对应 Bangumi 所在季，可用 Bangumi 封面补位
+    seasons = [dict(item) for item in (t.get("seasons") or []) if isinstance(item, dict)]
+    if b.get("poster_url"):
+        for item in seasons:
+            if int(item.get("season_number") or 0) == target_season and not item.get("poster_url"):
+                item["poster_url"] = b["poster_url"]
+
+    # 合并 genres / tags / studios / actors
+    genres = list(t.get("genres") or [])
+    for g in b.get("genres") or []:
+        if g and g not in genres:
+            genres.append(g)
+    tags = list(t.get("tags") or [])
+    for tag in b.get("tags") or []:
+        if tag and tag not in tags:
+            tags.append(tag)
+
+    t_overview = str(t.get("overview") or "").strip()
+    b_overview = str(b.get("overview") or "").strip()
+
+    if mode == "bangumi":
+        name = str(b.get("name") or t.get("name") or "").strip()
+        overview = b_overview or t_overview
+        rating = float(b.get("rating") or t.get("rating") or 0)
+        votes = int(b.get("votes") or t.get("votes") or 0)
+        studios = list(b.get("studios") or t.get("studios") or [])
+        actors = list(b.get("actors") or t.get("actors") or [])
+        directors = list(b.get("directors") or t.get("directors") or [])
+        writers = list(b.get("writers") or t.get("writers") or [])
+    else:
+        # hybrid
+        t_name = str(t.get("name") or "").strip()
+        b_name = str(b.get("name") or "").strip()
+        name = t_name if (t_name and (_has_cjk(t_name) or not b_name)) else (b_name or t_name)
+        overview = (
+            t_overview
+            if (t_overview and (_has_cjk(t_overview) or not b_overview))
+            else (b_overview or t_overview)
+        )
+        rating = float(t.get("rating") or b.get("rating") or 0)
+        votes = int(t.get("votes") or b.get("votes") or 0)
+        studios = list(t.get("studios") or b.get("studios") or [])
+        actors = list(t.get("actors") or b.get("actors") or [])
+        directors = list(t.get("directors") or b.get("directors") or [])
+        writers = list(t.get("writers") or b.get("writers") or [])
+
+    return {
+        **t,
+        "bangumi_id": b.get("bangumi_id"),
+        "name": name,
+        "original_name": str(t.get("original_name") or b.get("original_name") or "").strip(),
+        "year": t.get("year") or b.get("year"),
+        "premiered": str(t.get("premiered") or b.get("premiered") or "").strip(),
+        "overview": overview,
+        "rating": rating,
+        "votes": votes,
+        "genres": genres,
+        "tags": tags,
+        "studios": studios,
+        "actors": actors,
+        "directors": directors,
+        "writers": writers,
+        # 图片源：TMDB 为首选，缺失才用 Bangumi 封面兜底
+        "poster_url": str(t.get("poster_url") or b.get("poster_url") or "").strip(),
+        "fanart_url": str(t.get("fanart_url") or "").strip(),
+        "seasons": seasons,
+        "episodes": merged_eps,
+    }
+
+
+def _add_text(parent: ET.Element, tag: str, value: object) -> ET.Element | None:
+    text = str(value if value is not None else "").strip()
+    if not text:
+        return None
+    el = ET.SubElement(parent, tag)
+    el.text = text
+    return el
+
+
+def _add_ids(root: ET.Element, meta: dict) -> None:
+    tmdb_id = meta.get("tmdb_id")
+    bgm_id = meta.get("bangumi_id")
+    imdb_id = str(meta.get("imdb_id") or "").strip()
+    tvdb_id = str(meta.get("tvdb_id") or "").strip()
+    default_set = False
+    if tmdb_id:
+        _add_text(root, "tmdbid", tmdb_id)
+        el = ET.SubElement(root, "uniqueid", {"type": "tmdb", "default": "true"})
+        el.text = str(tmdb_id)
+        default_set = True
+    if bgm_id:
+        _add_text(root, "bangumiid", bgm_id)
+        attrs = {"type": "bangumi"}
+        if not default_set:
+            attrs["default"] = "true"
+            default_set = True
+        el = ET.SubElement(root, "uniqueid", attrs)
+        el.text = str(bgm_id)
+    if imdb_id:
+        _add_text(root, "imdbid", imdb_id)
+        el = ET.SubElement(root, "uniqueid", {"type": "imdb"})
+        el.text = imdb_id
+    if tvdb_id:
+        _add_text(root, "tvdbid", tvdb_id)
+        el = ET.SubElement(root, "uniqueid", {"type": "tvdb"})
+        el.text = tvdb_id
+
+
+def _add_ratings(root: ET.Element, meta: dict) -> None:
+    rating = float(meta.get("rating") or 0)
+    votes = int(meta.get("votes") or 0)
+    if rating <= 0:
+        return
+    _add_text(root, "rating", f"{rating:.1f}")
+    if votes > 0:
+        _add_text(root, "votes", votes)
+    ratings = ET.SubElement(root, "ratings")
+    source_name = "bangumi" if meta.get("source") == "bangumi" and not meta.get("tmdb_id") else "themoviedb"
+    item = ET.SubElement(ratings, "rating", {"name": source_name, "max": "10", "default": "true"})
+    _add_text(item, "value", f"{rating:.1f}")
+    if votes > 0:
+        _add_text(item, "votes", votes)
+
+
+def _add_people(root: ET.Element, meta: dict) -> None:
+    for director in meta.get("directors") or []:
+        _add_text(root, "director", director)
+    for writer in meta.get("writers") or []:
+        _add_text(root, "credits", writer)
+    for actor in (meta.get("actors") or [])[:20]:
+        if not isinstance(actor, dict) or not actor.get("name"):
+            continue
+        el = ET.SubElement(root, "actor")
+        _add_text(el, "name", actor.get("name"))
+        _add_text(el, "role", actor.get("role"))
+        _add_text(el, "thumb", actor.get("thumb"))
+
+
+def _serialize_xml(root: ET.Element) -> str:
+    ET.indent(root, space="  ")
+    body = ET.tostring(root, encoding="unicode", xml_declaration=False)
+    return '<?xml version="1.0" encoding="utf-8" standalone="yes"?>\n' + body + "\n"
+
+
+def render_tvshow_nfo(meta: dict) -> str:
+    root = ET.Element("tvshow")
+    _add_text(root, "title", meta.get("name") or meta.get("original_name"))
+    _add_text(root, "originaltitle", meta.get("original_name"))
+    _add_text(root, "plot", meta.get("overview"))
+    _add_text(root, "tagline", meta.get("tagline"))
+    _add_text(root, "year", meta.get("year"))
+    _add_text(root, "premiered", meta.get("premiered"))
+    _add_text(root, "status", meta.get("status"))
+    _add_ratings(root, meta)
+    _add_ids(root, meta)
+    for genre in meta.get("genres") or []:
+        _add_text(root, "genre", genre)
+    for tag in meta.get("tags") or []:
+        _add_text(root, "tag", tag)
+    for studio in meta.get("studios") or []:
+        _add_text(root, "studio", studio)
+    _add_people(root, meta)
+    return _serialize_xml(root)
+
+
+def render_movie_nfo(meta: dict) -> str:
+    root = ET.Element("movie")
+    _add_text(root, "title", meta.get("name") or meta.get("original_name"))
+    _add_text(root, "originaltitle", meta.get("original_name"))
+    _add_text(root, "plot", meta.get("overview"))
+    _add_text(root, "tagline", meta.get("tagline"))
+    _add_text(root, "year", meta.get("year"))
+    _add_text(root, "premiered", meta.get("premiered") or meta.get("release_date"))
+    if int(meta.get("runtime") or 0) > 0:
+        _add_text(root, "runtime", int(meta["runtime"]))
+    _add_ratings(root, meta)
+    _add_ids(root, meta)
+    for genre in meta.get("genres") or []:
+        _add_text(root, "genre", genre)
+    for tag in meta.get("tags") or []:
+        _add_text(root, "tag", tag)
+    for studio in meta.get("studios") or []:
+        _add_text(root, "studio", studio)
+    _add_people(root, meta)
+    return _serialize_xml(root)
+
+
+def render_episode_nfo(
+    meta: dict,
+    season: int,
+    episode: int,
+    ep_meta: dict | None = None,
+    fallback_title: str = "",
+) -> str:
+    ep = ep_meta or {}
+    root = ET.Element("episodedetails")
+    ep_title = str(ep.get("name") or fallback_title or f"第 {episode} 集").strip()
+    _add_text(root, "title", ep_title)
+    _add_text(root, "showtitle", meta.get("name") or meta.get("original_name"))
+    _add_text(root, "season", season)
+    _add_text(root, "episode", episode)
+    _add_text(root, "aired", ep.get("air_date"))
+    _add_text(root, "plot", ep.get("overview"))
+    if int(ep.get("runtime") or 0) > 0:
+        _add_text(root, "runtime", int(ep["runtime"]))
+    if float(ep.get("rating") or 0) > 0:
+        _add_text(root, "rating", f"{float(ep['rating']):.1f}")
+    if meta.get("tmdb_id"):
+        el = ET.SubElement(root, "uniqueid", {"type": "tmdb", "default": "true"})
+        el.text = f"{meta['tmdb_id']}:S{season:02d}E{episode:02d}"
+    return _serialize_xml(root)
+
+
+def infer_show_root(video_path: Path, group_target: Path, media_type: str) -> Path:
+    """从落盘后的视频路径反推出作品根目录（跳过 Season xx / Specials 等季目录）。"""
+    parent = video_path.parent
+    if media_type == "movie":
+        return parent
+    if (
+        parent != group_target
+        and (
+            parent.name.lower() in SPECIAL_SEASON_FOLDER_NAMES
+            or bool(_SEASON_DIR_RE.match(parent.name.strip()))
+        )
+        and is_within(parent.parent, group_target)
+        and parent.parent != group_target
+    ):
+        return parent.parent
+    return parent
+
+
+def _write_text_if_needed(
+    path: Path,
+    content: str,
+    overwrite: bool,
+    boundary: Path | None,
+) -> tuple[str, str]:
+    if boundary is not None and not is_within(path, boundary):
+        return "failed", f"刮削写入越界：{path}"
+    if path.exists() and not overwrite:
+        return "skipped", ""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+        return "written", ""
+    except OSError as exc:
+        return "failed", f"写入 {path.name} 失败：{exc}"
+
+
+def _download_image_if_needed(
+    path: Path,
+    url: str,
+    overwrite: bool,
+    boundary: Path | None,
+    downloader: Callable[[str], bytes],
+) -> tuple[str, str]:
+    if not url:
+        return "skipped", ""
+    if boundary is not None and not is_within(path, boundary):
+        return "failed", f"刮削图片越界：{path}"
+    if path.exists() and not overwrite:
+        return "skipped", ""
+    try:
+        data = downloader(url)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        return "written", ""
+    except (MetadataError, OSError) as exc:
+        return "failed", f"下载 {path.name} 失败：{exc}"
+
+
+def scrape_work(
+    show_root: Path,
+    meta: dict,
+    video_entries: list[dict],
+    settings: dict[str, Any],
+    boundary: Path | None = None,
+    downloader: Callable[[str], bytes] = download_binary,
+) -> dict[str, Any]:
+    """为单个作品目录写出 NFO 与图片，返回统计与实际写出的文件列表。"""
+    write_nfo = bool(settings.get("scraper.write_nfo", True))
+    dl_poster = bool(settings.get("scraper.download_poster", True))
+    dl_fanart = bool(settings.get("scraper.download_fanart", True))
+    dl_season_poster = bool(settings.get("scraper.download_season_poster", True))
+    dl_ep_thumb = bool(settings.get("scraper.download_episode_thumb", True))
+    overwrite = bool(settings.get("scraper.overwrite_existing", False))
+    media_type = str(meta.get("media_type") or "tv")
+
+    stats = {
+        "nfo_written": 0,
+        "images_downloaded": 0,
+        "skipped": 0,
+        "failed": 0,
+        "files_written": [],
+        "errors": [],
+    }
+
+    def record(kind: str, path: Path, status: str, err: str) -> None:
+        if status == "written":
+            stats["files_written"].append(str(path))
+            if kind == "nfo":
+                stats["nfo_written"] += 1
+            else:
+                stats["images_downloaded"] += 1
+        elif status == "skipped":
+            stats["skipped"] += 1
+        else:
+            stats["failed"] += 1
+            if err:
+                stats["errors"].append(err)
+
+    if dl_poster and meta.get("poster_url"):
+        p = show_root / "poster.jpg"
+        st, err = _download_image_if_needed(p, str(meta["poster_url"]), overwrite, boundary, downloader)
+        record("image", p, st, err)
+
+    if dl_fanart and meta.get("fanart_url"):
+        p = show_root / "fanart.jpg"
+        st, err = _download_image_if_needed(p, str(meta["fanart_url"]), overwrite, boundary, downloader)
+        record("image", p, st, err)
+
+    if media_type == "movie":
+        nfo_xml = render_movie_nfo(meta)
+        if write_nfo:
+            # 写 <视频名>.nfo（Jellyfin/Emby 最稳）；若目录里只有一个电影视频也兼容 movie.nfo
+            for entry in video_entries:
+                vpath = Path(str(entry["target_path"]))
+                nfo_path = vpath.with_suffix(".nfo")
+                st, err = _write_text_if_needed(nfo_path, nfo_xml, overwrite, boundary)
+                record("nfo", nfo_path, st, err)
+            if not video_entries:
+                nfo_path = show_root / "movie.nfo"
+                st, err = _write_text_if_needed(nfo_path, nfo_xml, overwrite, boundary)
+                record("nfo", nfo_path, st, err)
+        return stats
+
+    # TV 剧集：tvshow.nfo + 季海报 + 每集 .nfo + 单集剧照
+    if write_nfo:
+        tv_nfo = show_root / "tvshow.nfo"
+        st, err = _write_text_if_needed(tv_nfo, render_tvshow_nfo(meta), overwrite, boundary)
+        record("nfo", tv_nfo, st, err)
+
+    season_posters: dict[int, str] = {}
+    for item in meta.get("seasons") or []:
+        if isinstance(item, dict) and item.get("poster_url"):
+            season_posters[int(item.get("season_number") or 0)] = str(item["poster_url"])
+
+    seen_seasons: set[int] = set()
+    episodes_map = meta.get("episodes") if isinstance(meta.get("episodes"), dict) else {}
+
+    for entry in video_entries:
+        vpath = Path(str(entry["target_path"]))
+        season = entry.get("season")
+        episode = entry.get("episode")
+        kind = str(entry.get("kind") or "episode")
+        if season is None:
+            season = 0 if kind == "special" else 1
+        season_int = int(season)
+        seen_seasons.add(season_int)
+
+        if episode is None:
+            continue
+        ep_int = int(episode)
+        ep_meta = episodes_map.get(f"{season_int}:{ep_int}")
+        if write_nfo:
+            nfo_path = vpath.with_suffix(".nfo")
+            fallback = str(entry.get("ep_title") or "")
+            xml = render_episode_nfo(meta, season_int, ep_int, ep_meta, fallback)
+            st, err = _write_text_if_needed(nfo_path, xml, overwrite, boundary)
+            record("nfo", nfo_path, st, err)
+        if dl_ep_thumb and isinstance(ep_meta, dict) and ep_meta.get("still_url"):
+            thumb_path = vpath.with_name(f"{vpath.stem}-thumb.jpg")
+            st, err = _download_image_if_needed(
+                thumb_path, str(ep_meta["still_url"]), overwrite, boundary, downloader
+            )
+            record("image", thumb_path, st, err)
+
+    if dl_season_poster:
+        for season_int in sorted(seen_seasons):
+            url = season_posters.get(season_int)
+            if not url:
+                continue
+            fname = (
+                "season-specials-poster.jpg"
+                if season_int == 0
+                else f"season{season_int:02d}-poster.jpg"
+            )
+            p = show_root / fname
+            st, err = _download_image_if_needed(p, url, overwrite, boundary, downloader)
+            record("image", p, st, err)
+
+    return stats
+
+
+def fetch_merged_metadata(
+    tmdb_id: int | None,
+    bangumi_id: int | None,
+    media_type: str,
+    seasons: list[int],
+    settings: dict[str, Any],
+    season_for_bgm: int | None = None,
+) -> dict:
+    """按设置拉取并合并 TMDB / Bangumi 完整元数据；支持只传其中任意一个 ID。"""
+    api_key = str(settings.get("providers.tmdb_api_key") or "").strip()
+    language = str(settings.get("providers.tmdb_lang") or "zh-CN").strip() or "zh-CN"
+    bgm_token = str(settings.get("providers.bangumi_token") or "").strip()
+    mode = normalize_metadata_source(settings.get("scraper.metadata_source"))
+
+    bgm_meta: dict | None = None
+    if bangumi_id:
+        bgm_meta = fetch_bangumi_subject(int(bangumi_id), bgm_token)
+        if not media_type:
+            media_type = str(bgm_meta.get("media_type") or "tv")
+
+    resolved_tmdb_id = int(tmdb_id) if tmdb_id else None
+    resolved_media_type = media_type or "tv"
+
+    # 只传了 Bangumi ID 时，如果配置了 TMDB API Key，尝试自动映射 TMDB 以补齐分季和高清图
+    if not resolved_tmdb_id and bgm_meta is not None and api_key:
+        mapped = resolve_tmdb_from_bangumi(bgm_meta, api_key, language)
+        if mapped is not None:
+            resolved_tmdb_id = int(mapped["id"])
+            resolved_media_type = str(mapped.get("media_type") or resolved_media_type)
+
+    tmdb_meta: dict | None = None
+    if resolved_tmdb_id and api_key:
+        if resolved_media_type == "movie":
+            tmdb_meta = fetch_movie_full(resolved_tmdb_id, api_key, language)
+        else:
+            tmdb_meta = fetch_tv_full(resolved_tmdb_id, api_key, language, seasons or [1])
+        tmdb_meta = resolve_display_name(
+            tmdb_meta, api_key, name_language_order(settings), language
+        )
+
+    if tmdb_meta is None and bgm_meta is None:
+        if resolved_tmdb_id and not api_key:
+            raise MetadataError("请先在设置页填写 TMDB API Key")
+        raise MetadataError("缺少可用的 TMDB ID 或 Bangumi ID，无法刮削")
+
+    return merge_metadata(tmdb_meta, bgm_meta, mode, season_for_bgm=season_for_bgm)
+
+
+def scrape_operation(
+    operation: dict,
+    scan: dict | None,
+    settings: dict[str, Any],
+    media_root: Path,
+    downloader: Callable[[str], bytes] = download_binary,
+    meta_fetcher: Callable[..., dict] | None = None,
+) -> dict[str, Any]:
+    """对一次已完成的执行记录里已落盘的视频条目进行本地刮削。"""
+    fetcher = meta_fetcher or fetch_merged_metadata
+    files_by_id = {
+        str(row.get("id") or ""): row
+        for row in ((scan or {}).get("files") or [])
+        if isinstance(row, dict)
+    }
+    group_targets = {
+        str(g.get("id") or ""): Path(str(g.get("target") or g.get("source") or media_root))
+        for g in ((operation.get("summary") or {}).get("groups") or [])
+        if isinstance(g, dict)
+    }
+
+    # 按 (show_root, media_type, tmdb_id, bangumi_id) 聚合本次执行落盘的视频文件
+    buckets: dict[tuple, dict] = {}
+    for item in operation.get("items") or []:
+        if item.get("status") != "done":
+            continue
+        if item.get("category") != "video":
+            continue
+        target_text = str(item.get("target_path") or "")
+        if not target_text:
+            continue
+        target_path = Path(target_text)
+        if not target_path.is_file():
+            continue
+        row = files_by_id.get(str(item.get("file_id") or "")) or {}
+        match = row.get("match") if isinstance(row.get("match"), dict) else {}
+        fields = row.get("fields") if isinstance(row.get("fields"), dict) else {}
+        tmdb_id = match.get("tmdb_id")
+        bgm_id = match.get("bangumi_id")
+        if not tmdb_id and not bgm_id:
+            continue
+        kind = str(row.get("kind") or "episode")
+        media_type = str(match.get("media_type") or ("movie" if kind == "movie" else "tv"))
+        gid = str(item.get("group_id") or "")
+        boundary = group_targets.get(gid, media_root)
+        show_root = infer_show_root(target_path, boundary, media_type)
+        key = (str(show_root), media_type, int(tmdb_id) if tmdb_id else 0, int(bgm_id) if bgm_id else 0)
+        bucket = buckets.setdefault(
+            key,
+            {
+                "show_root": show_root,
+                "boundary": boundary,
+                "media_type": media_type,
+                "tmdb_id": int(tmdb_id) if tmdb_id else None,
+                "bangumi_id": int(bgm_id) if bgm_id else None,
+                "seasons": set(),
+                "entries": [],
+            },
+        )
+        season_val = fields.get("season")
+        if season_val is None:
+            season_val = 0 if kind == "special" else 1
+        bucket["seasons"].add(int(season_val))
+        bucket["entries"].append(
+            {
+                "target_path": str(target_path),
+                "season": int(season_val),
+                "episode": fields.get("episode"),
+                "kind": kind,
+                "ep_title": str(fields.get("ep_title") or ""),
+            }
+        )
+
+    total = {
+        "works_scraped": 0,
+        "nfo_written": 0,
+        "images_downloaded": 0,
+        "skipped": 0,
+        "failed": 0,
+        "files_written": [],
+        "errors": [],
+    }
+    if not buckets:
+        return total
+
+    for bucket in buckets.values():
+        seasons = sorted(bucket["seasons"])
+        non_zero = [s for s in seasons if s > 0]
+        season_for_bgm = non_zero[0] if len(non_zero) == 1 else (seasons[0] if seasons else 1)
+        try:
+            meta = fetcher(
+                tmdb_id=bucket["tmdb_id"],
+                bangumi_id=bucket["bangumi_id"],
+                media_type=bucket["media_type"],
+                seasons=seasons,
+                settings=settings,
+                season_for_bgm=season_for_bgm,
+            )
+            res = scrape_work(
+                show_root=bucket["show_root"],
+                meta=meta,
+                video_entries=bucket["entries"],
+                settings=settings,
+                boundary=bucket["boundary"],
+                downloader=downloader,
+            )
+            total["works_scraped"] += 1
+            total["nfo_written"] += res["nfo_written"]
+            total["images_downloaded"] += res["images_downloaded"]
+            total["skipped"] += res["skipped"]
+            total["failed"] += res["failed"]
+            total["files_written"].extend(res["files_written"])
+            total["errors"].extend(res["errors"])
+        except (MetadataError, OSError) as exc:
+            total["failed"] += 1
+            total["errors"].append(f"{bucket['show_root'].name} 刮削失败：{exc}")
+
+    return total
+
+
+def cleanup_scraped_files(files: list[str], groups: list[dict], media_root: Path) -> list[str]:
+    """撤销执行时，顺手清理本次执行自动生成的 NFO 和图片文件（绝不删视频或越界文件）。"""
+    allowed_ext = {".nfo", ".jpg", ".jpeg", ".png", ".webp"}
+    boundaries = [
+        Path(str(g.get("target") or g.get("source") or media_root))
+        for g in groups
+        if isinstance(g, dict)
+    ] or [media_root]
+    removed: list[str] = []
+    for text in files:
+        path = Path(str(text or ""))
+        if path.suffix.lower() not in allowed_ext or not path.is_file():
+            continue
+        if not any(is_within(path, root) for root in boundaries):
+            continue
+        try:
+            path.unlink()
+            removed.append(str(path))
+        except OSError:
+            continue
+    return removed

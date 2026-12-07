@@ -169,6 +169,7 @@ export interface WorkflowPresetOptions {
   min_title_length: number;
   max_files: number;
   conflict_policy: "skip" | "overwrite" | "suffix";
+  transfer_mode: "move" | "hardlink";
   keep_empty_dirs: boolean;
   asset_policy: "move" | "keep";
   batch_size: number;
@@ -176,6 +177,13 @@ export interface WorkflowPresetOptions {
   retry_times: number;
   retry_backoff_seconds: number;
   scraper_enabled: boolean;
+  scraper_metadata_source: "hybrid" | "tmdb" | "bangumi";
+  scraper_write_nfo: boolean;
+  scraper_download_poster: boolean;
+  scraper_download_fanart: boolean;
+  scraper_download_season_poster: boolean;
+  scraper_download_episode_thumb: boolean;
+  scraper_overwrite_existing: boolean;
 }
 
 export interface NamingPreset {
@@ -329,6 +337,7 @@ export interface ExecuteResponse {
   preset_name: string;
   dry_run: boolean;
   conflict_policy: string;
+  transfer_mode?: "move" | "hardlink";
   keep_empty_dirs: boolean;
   operation_id: string | null;
   status?: string;
@@ -434,10 +443,19 @@ export interface OperationRecord {
     failed?: number;
     conflict?: number;
     conflict_policy?: string;
+    transfer_mode?: "move" | "hardlink";
     source_operation?: string;
     merged?: number;
     remaining_source?: number;
     resolution?: ResolutionStats;
+    scrape?: {
+      works_scraped: number;
+      nfo_written: number;
+      images_downloaded: number;
+      skipped: number;
+      failed: number;
+      errors?: string[];
+    };
   };
   created_at: string;
   undone_at: string | null;
@@ -1150,4 +1168,41 @@ export interface PatternCacheResponse {
   total: number;
   entries: PatternCacheEntry[];
   decisions: PatternDecisionRecord[];
+}
+
+export interface IntegrationApiKeyStatus {
+  enabled: boolean;
+  api_key: string;
+  masked: string;
+}
+
+export interface IntegrationJob {
+  id: string;
+  external_ref: string;
+  source_path: string;
+  id_type: "tmdb" | "bangumi" | string;
+  work_id: string;
+  tmdb_id: number | null;
+  bangumi_id: number | null;
+  work_title: string;
+  media_type: "tv" | "movie" | string;
+  season: number | null;
+  transfer_mode: "move" | "hardlink" | string;
+  scrape: boolean;
+  status: string;
+  scan_id: string;
+  operation_id: string;
+  message: string;
+  summary: {
+    counts?: { done?: number; skipped?: number; failed?: number; conflict?: number };
+    scrape?: {
+      works_scraped?: number;
+      nfo_written?: number;
+      images_downloaded?: number;
+      failed?: number;
+    } | null;
+    errors?: string[];
+  };
+  created_at: string;
+  updated_at: string;
 }

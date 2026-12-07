@@ -14,7 +14,7 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 
-from ..config import read_auth_hash, write_auth_hash
+from ..config import read_api_key, read_auth_hash, write_api_key, write_auth_hash
 from ..store import (
     cleanup_expired_sessions,
     create_session,
@@ -122,6 +122,48 @@ def is_authenticated(token: str | None) -> bool:
 def logout(token: str | None) -> None:
     if token:
         delete_session(_token_hash(token))
+
+
+def api_key_enabled() -> bool:
+    return bool(read_api_key())
+
+
+def generate_api_key() -> str:
+    """生成并保存新的外部联动 API Key。"""
+    key = f"ani_{secrets.token_urlsafe(24)}"
+    write_api_key(key)
+    return key
+
+
+def clear_api_key() -> None:
+    write_api_key(None)
+
+
+def verify_api_key(candidate: str | None) -> bool:
+    stored = read_api_key()
+    given = str(candidate or "").strip()
+    if not stored or not given:
+        return False
+    return hmac.compare_digest(stored, given)
+
+
+def extract_api_key(headers) -> str:
+    """从请求头提取 API Key（支持 X-API-Key 或 Authorization: Bearer <key>）。"""
+    direct = str(headers.get("x-api-key") or "").strip()
+    if direct:
+        return direct
+    auth_header = str(headers.get("authorization") or "").strip()
+    if auth_header.lower().startswith("bearer "):
+        return auth_header[7:].strip()
+    return ""
+
+
+def mask_api_key(key: str) -> str:
+    if not key:
+        return ""
+    if len(key) <= 10:
+        return "***"
+    return f"{key[:6]}...{key[-4:]}"
 
 
 def _client_key(ip: str) -> str:

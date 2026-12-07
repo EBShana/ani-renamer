@@ -1,0 +1,602 @@
+"""外部联动入库引擎：供 Radarr / Sonarr 类内容库管理工具调用。
+
+完整流水线：
+1. 校验传入路径（必须在 MEDIA_ROOT 内）并定位所属目录组（或校验显式 target_dir）；
+2. 定向扫描该文件/目录（不扫整个源目录），单文件自动带出同主名字幕；
+3. 按传入的 TMDB ID / Bangumi ID（支持单传或双传）拉取完整元数据并强制绑定所有扫描条目；
+4. 用同一套 preview.build_preview 生成目标路径（所见即所得），出现路径撞车等预览错误时安全拦下；
+5. 按移动 / 硬链接执行入库并落入标准执行历史（支持在网页端一键撤销）；
+6. 如启用刮削，直接复用本次已拉取的元数据写出 NFO 与海报/背景图/季海报/单集剧照。
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any, Callable
+
+from ..config import get_media_root, load_settings
+from ..scanner_helpers import is_under
+from ..store import (
+    create_integration_job,
+    finalize_operation,
+    get_group,
+    get_operation,
+    list_groups,
+    list_rules,
+    operation_item_counts,
+    update_integration_job,
+    update_operation_item,
+    update_operation_summary,
+)
+from .executor import (
+    DirIndex,
+    build_group_map,
+    cleanup_done_sources,
+    execute_item,
+    normalize_policy,
+    normalize_transfer_mode,
+)
+from .metadata import MetadataError, download_binary
+from .operations import _write_move_markers, build_plan, build_summary, create_operation
+from .preview import build_preview, load_preset
+from .scan_store import put_scan, save_scan
+from .scanner import ScanError, resolve_entry, scan_target_path
+from .scraper import fetch_merged_metadata, infer_show_root, scrape_work
+
+
+class IntegrationError(Exception):
+    """可直接返回给调用方的中文错误说明。"""
+
+    def __init__(self, message: str, status_code: int = 400) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def resolve_group_for_path(
+    source_path: Path,
+    media_root: Path,
+    group_id: str = "",
+    target_dir: str = "",
+) -> dict[str, Any]:
+    """根据传入路径匹配最合适的目录组；未命中且给了 target_dir 时构造受边界约束的临时组。"""
+    if group_id:
+        group = get_group(group_id)
+        if group is None:
+            raise IntegrationError(f"指定的目录组不存在：{group_id}", 404)
+        group_source = Path(str(group["source"])).expanduser().resolve()
+        if not is_under(source_path, group_source):
+            raise IntegrationError(
+                f"路径不在目录组「{group.get('name') or group_id}」的源目录内：{source_path}", 400
+            )
+        return dict(group)
+
+    # 自动匹配：选择包含 source_path 且源路径最长（最精确）的目录组
+    matched: list[tuple[int, dict[str, Any]]] = []
+    for item in list_groups():
+        try:
+            g_src = Path(str(item["source"])).expanduser().resolve()
+        except OSError:
+            continue
+        if is_under(source_path, g_src):
+            matched.append((len(str(g_src)), dict(item)))
+    if matched:
+        matched.sort(key=lambda pair: pair[0], reverse=True)
+        group = matched[0][1]
+        if target_dir:
+            resolved_target = _resolve_target_dir(target_dir, media_root)
+            group = {**group, "target": str(resolved_target)}
+        return group
+
+    if target_dir:
+        resolved_target = _resolve_target_dir(target_dir, media_root)
+        virtual_source = source_path.parent if source_path.is_file() else source_path.parent
+        if not is_under(virtual_source, media_root):
+            virtual_source = media_root
+        return {
+            "id": "ext-custom",
+            "name": "外部联动",
+            "source": str(virtual_source),
+            "target": str(resolved_target),
+        }
+
+    raise IntegrationError(
+        "路径不属于任何已配置的目录组，请先在网页端添加包含该下载目录的目录组，或在请求里传入 target_dir",
+        400,
+    )
+
+
+def _resolve_target_dir(raw: str, media_root: Path) -> Path:
+    candidate = Path(raw)
+    if not candidate.is_absolute():
+        candidate = media_root / raw
+    resolved = candidate.expanduser().resolve()
+    if not is_under(resolved, media_root):
+        raise IntegrationError(f"目标目录不在媒体根目录内：{raw}", 400)
+    return resolved
+
+
+def _bind_scan_to_metadata(
+    scan: dict[str, Any],
+    meta: dict[str, Any],
+    *,
+    work_key: str,
+    forced_season: int | None = None,
+) -> None:
+    """将定向扫描出的所有视频和特典目录直接绑定到指定作品元数据。"""
+    title = str(meta.get("name") or meta.get("original_name") or "").strip()
+    year = meta.get("year")
+    media_type = str(meta.get("media_type") or "tv")
+    episodes_map = meta.get("episodes") if isinstance(meta.get("episodes"), dict) else {}
+    tmdb_id = meta.get("tmdb_id")
+    bgm_id = meta.get("bangumi_id")
+
+    match_info = {
+        "source": "tmdb" if tmdb_id else "bangumi",
+        "tmdb_id": tmdb_id,
+        "bangumi_id": bgm_id,
+        "media_type": media_type,
+        "name": title,
+        "original_name": str(meta.get("original_name") or ""),
+        "year": year,
+        "poster": str(meta.get("poster") or ""),
+    }
+
+    for row in scan.get("files") or []:
+        if not isinstance(row, dict):
+            continue
+        fields = row.setdefault("fields", {})
+        if row.get("category") != "video":
+            continue
+
+        row["identify"] = {
+            "work_id": work_key,
+            "title": title,
+            "year": year,
+            "confidence": "confirmed",
+            "source": "external_id",
+            "segment": "",
+            "needs_confirm": False,
+        }
+        row["match"] = dict(match_info)
+        fields["series"] = title
+        if year:
+            fields["year"] = int(year)
+
+        if media_type == "movie" and row.get("kind") != "special":
+            row["kind"] = "movie"
+            fields["season"] = None
+            fields["episode"] = None
+            if meta.get("premiered") or meta.get("release_date"):
+                fields["air_date"] = str(meta.get("premiered") or meta.get("release_date") or "")
+            continue
+
+        if row.get("kind") == "unknown":
+            row["kind"] = "episode"
+        if row.get("kind") == "episode":
+            if forced_season is not None:
+                fields["season"] = int(forced_season)
+            elif fields.get("season") is None:
+                fields["season"] = 1
+        elif row.get("kind") == "special" and fields.get("season") is None:
+            fields["season"] = 0
+
+        season_val = fields.get("season")
+        ep_val = fields.get("episode")
+        if season_val is not None and ep_val is not None:
+            ep_meta = episodes_map.get(f"{int(season_val)}:{int(ep_val)}")
+            if isinstance(ep_meta, dict):
+                if ep_meta.get("name"):
+                    fields["ep_title"] = str(ep_meta["name"])
+                if ep_meta.get("air_date"):
+                    fields["air_date"] = str(ep_meta["air_date"])
+
+    # 将本次定向扫描里跳过的特典目录（CDs/SPs/Scans 等）一并归属到该作品
+    special_decisions = scan.setdefault("special_decisions", {})
+    for item in scan.get("ignored_dirs") or []:
+        if not isinstance(item, dict) or item.get("reason") != "special":
+            continue
+        gid = str(item.get("group_id") or "")
+        rel = str(item.get("path") or "").strip("/")
+        if rel:
+            special_decisions[f"{gid}:{rel}"] = {
+                "work_id": work_key,
+                "title": title,
+                "year": year,
+            }
+
+
+def run_ingest(
+    *,
+    path: str,
+    id_type: str = "tmdb",
+    work_id: str | int | None = None,
+    tmdb_id: int | None = None,
+    bangumi_id: int | None = None,
+    media_type: str = "",
+    season: int | None = None,
+    group_id: str = "",
+    target_dir: str = "",
+    naming_preset_id: str = "",
+    transfer_mode: str | None = None,
+    scrape: bool | None = None,
+    conflict_policy: str | None = None,
+    dry_run: bool = False,
+    external_ref: str = "",
+    meta_fetcher: Callable[..., dict] | None = None,
+    image_downloader: Callable[[str], bytes] = download_binary,
+) -> dict[str, Any]:
+    """执行一次完整的外部联动入库：定向扫描 → 绑定作品 ID → 预览 → 硬链接/移动 → 本地刮削。"""
+    settings = load_settings()
+    media_root = get_media_root()
+
+    # 解析作品 ID：支持 id_type + work_id，也支持直接传 tmdb_id / bangumi_id（或双传）
+    norm_type = str(id_type or "tmdb").strip().lower()
+    if norm_type in ("bgm", "bangumi"):
+        norm_type = "bangumi"
+    elif norm_type not in ("tmdb", "bangumi"):
+        raise IntegrationError(f"不支持的 id_type：{id_type}（仅支持 tmdb 或 bangumi）", 400)
+
+    resolved_tmdb = int(tmdb_id) if tmdb_id else None
+    resolved_bgm = int(bangumi_id) if bangumi_id else None
+    if work_id is not None and str(work_id).strip():
+        try:
+            numeric = int(str(work_id).strip())
+        except ValueError as exc:
+            raise IntegrationError(f"作品 ID 必须是数字：{work_id}", 400) from exc
+        if norm_type == "bangumi":
+            resolved_bgm = resolved_bgm or numeric
+        else:
+            resolved_tmdb = resolved_tmdb or numeric
+
+    if not resolved_tmdb and not resolved_bgm:
+        raise IntegrationError("请提供作品 ID（tmdb_id / bangumi_id 或 id_type + work_id）", 400)
+
+    effective_mode = normalize_transfer_mode(
+        transfer_mode if transfer_mode is not None else settings.get("execution.transfer_mode", "move")
+    )
+    effective_scrape = (
+        bool(scrape) if scrape is not None else bool(settings.get("scraper.enabled", False))
+    )
+    effective_policy = normalize_policy(
+        conflict_policy if conflict_policy is not None else settings.get("execution.conflict_policy", "skip")
+    )
+
+    try:
+        resolved_path = resolve_entry(path, media_root)
+    except ScanError as exc:
+        raise IntegrationError(str(exc), 400) from exc
+
+    group = resolve_group_for_path(resolved_path, media_root, group_id=group_id, target_dir=target_dir)
+
+    preset = load_preset(naming_preset_id or None)
+    if preset is None:
+        raise IntegrationError("没有可用的命名预设", 500)
+
+    job = create_integration_job(
+        source_path=str(resolved_path),
+        id_type="bangumi" if (resolved_bgm and not resolved_tmdb) else "tmdb",
+        work_id=str(resolved_tmdb or resolved_bgm),
+        tmdb_id=resolved_tmdb,
+        bangumi_id=resolved_bgm,
+        media_type=media_type or "tv",
+        season=season,
+        transfer_mode=effective_mode,
+        scrape=effective_scrape,
+        external_ref=external_ref,
+        status="running",
+        message="正在扫描并获取元数据",
+    )
+    job_id = str(job["id"])
+
+    try:
+        rules = list_rules()
+        scan = scan_target_path(resolved_path, group, media_root, settings, rules)
+        videos = [row for row in scan.get("files") or [] if row.get("category") == "video"]
+        if not videos:
+            update_integration_job(job_id, status="failed", message="指定路径下没有找到视频文件")
+            raise IntegrationError("指定路径下没有找到视频文件", 400)
+
+        # 收集涉及的季号（若外部显式传了 season 则优先加入）
+        seasons_set: set[int] = set()
+        if season is not None:
+            seasons_set.add(int(season))
+        for row in videos:
+            s = (row.get("fields") or {}).get("season")
+            if s is not None:
+                seasons_set.add(int(s))
+            elif row.get("kind") == "special":
+                seasons_set.add(0)
+            else:
+                seasons_set.add(1)
+
+        fetcher = meta_fetcher or fetch_merged_metadata
+        meta = fetcher(
+            tmdb_id=resolved_tmdb,
+            bangumi_id=resolved_bgm,
+            media_type=media_type,
+            seasons=sorted(seasons_set) or [1],
+            settings=settings,
+            season_for_bgm=season,
+        )
+        final_tmdb_id = int(meta["tmdb_id"]) if meta.get("tmdb_id") else resolved_tmdb
+        final_bgm_id = int(meta["bangumi_id"]) if meta.get("bangumi_id") else resolved_bgm
+        final_media_type = str(meta.get("media_type") or media_type or "tv")
+        work_title = str(meta.get("name") or meta.get("original_name") or "").strip()
+
+        work_key = f"ext-{final_media_type}-{final_tmdb_id or final_bgm_id}"
+        _bind_scan_to_metadata(scan, meta, work_key=work_key, forced_season=season)
+        scan_id = str(put_scan(scan))
+        saved_scan = scan
+
+        preview_data = build_preview(saved_scan, preset, settings)
+        preview_summary = preview_data.get("summary") or {}
+        preview_rows = preview_data.get("rows") or []
+
+        work_info = {
+            "title": work_title,
+            "original_title": str(meta.get("original_name") or ""),
+            "year": meta.get("year"),
+            "media_type": final_media_type,
+            "tmdb_id": final_tmdb_id,
+            "bangumi_id": final_bgm_id,
+        }
+
+        if dry_run:
+            summary_payload = {
+                "preview": preview_summary,
+                "targets": [
+                    {
+                        "original_path": row.get("original_path"),
+                        "new_path": row.get("new_path"),
+                        "category": row.get("category"),
+                        "status": row.get("status"),
+                        "messages": row.get("messages") or [],
+                    }
+                    for row in preview_rows
+                    if row.get("action") == "rename"
+                ],
+            }
+            update_integration_job(
+                job_id,
+                status="dry_run",
+                tmdb_id=final_tmdb_id,
+                bangumi_id=final_bgm_id,
+                work_title=work_title,
+                media_type=final_media_type,
+                scan_id=scan_id,
+                message="演练预览完成（未改动磁盘）",
+                summary=summary_payload,
+            )
+            return {
+                "job_id": job_id,
+                "status": "dry_run",
+                "dry_run": True,
+                "work": work_info,
+                "scan_id": scan_id,
+                "operation_id": None,
+                "transfer_mode": effective_mode,
+                "scrape_enabled": effective_scrape,
+                "preview": preview_summary,
+                "targets": summary_payload["targets"],
+            }
+
+        # 预览有严重冲突（如多文件映射到同一目标路径）时安全拦下，不盲目写盘
+        if int(preview_summary.get("error") or 0) > 0:
+            err_msgs = [
+                f"{Path(str(r.get('original_path') or '')).name}：{'；'.join(r.get('messages') or [])}"
+                for r in preview_rows
+                if r.get("status") == "error"
+            ]
+            summary_payload = {"preview": preview_summary, "errors": err_msgs[:20]}
+            update_integration_job(
+                job_id,
+                status="needs_attention",
+                tmdb_id=final_tmdb_id,
+                bangumi_id=final_bgm_id,
+                work_title=work_title,
+                media_type=final_media_type,
+                scan_id=scan_id,
+                message="预览发现目标路径冲突，已拦截等待人工处理",
+                summary=summary_payload,
+            )
+            return {
+                "job_id": job_id,
+                "status": "needs_attention",
+                "work": work_info,
+                "scan_id": scan_id,
+                "operation_id": None,
+                "transfer_mode": effective_mode,
+                "message": "预览发现目标路径冲突，已拦截等待人工处理",
+                "preview": preview_summary,
+                "errors": err_msgs[:20],
+            }
+
+        plan = build_plan(preview_rows)
+        if not plan:
+            update_integration_job(
+                job_id,
+                status="done",
+                tmdb_id=final_tmdb_id,
+                bangumi_id=final_bgm_id,
+                work_title=work_title,
+                media_type=final_media_type,
+                scan_id=scan_id,
+                message="所有文件已在目标位置，无需整理",
+                summary={"counts": {"done": 0, "skipped": len(preview_rows), "failed": 0, "conflict": 0}},
+            )
+            return {
+                "job_id": job_id,
+                "status": "done",
+                "work": work_info,
+                "scan_id": scan_id,
+                "operation_id": None,
+                "transfer_mode": effective_mode,
+                "message": "所有文件已在目标位置，无需整理",
+                "counts": {"done": 0, "skipped": len(preview_rows), "failed": 0, "conflict": 0},
+                "scrape": None,
+                "targets": [],
+            }
+
+        groups_snapshot = saved_scan.get("groups") or [group]
+        operation_id, _ = create_operation(
+            scan_id=scan_id,
+            preset_id=preset["id"],
+            preset_name=f"{preset['name']}（外部联动）",
+            items=plan,
+            groups=groups_snapshot,
+            policy=effective_policy,
+            transfer_mode=effective_mode,
+            extra_summary={
+                "source": "integration",
+                "job_id": job_id,
+                "external_ref": external_ref,
+                "scrape_requested": effective_scrape,
+            },
+        )
+
+        # 同步逐条执行（单作品一般 1~24 集，硬链接毫秒级完成，方便外部工具直接拿到结果）
+        group_map = build_group_map(groups_snapshot, media_root)
+        low_io = bool(settings.get("execution.network_drive_mode"))
+        index = DirIndex(low_io=low_io)
+        op_now = get_operation(operation_id) or {}
+        targets_done: list[dict[str, Any]] = []
+        done_videos_for_scrape: list[dict[str, Any]] = []
+        files_by_id = {str(r.get("id") or ""): r for r in saved_scan.get("files") or []}
+
+        for item in op_now.get("items") or []:
+            if item.get("status") != "planned":
+                continue
+            st, final_target, msg = execute_item(
+                item,
+                group_map,
+                media_root,
+                effective_policy,
+                index=index,
+                transfer_mode=effective_mode,
+            )
+            update_operation_item(
+                operation_id,
+                int(item["seq"]),
+                st,
+                final_target or str(item.get("target_path") or ""),
+                msg,
+            )
+            targets_done.append(
+                {
+                    "original_path": item.get("original_path"),
+                    "target_path": final_target or item.get("target_path"),
+                    "category": item.get("category"),
+                    "status": st,
+                    "message": msg,
+                }
+            )
+            if st == "done" and item.get("category") == "video":
+                row = files_by_id.get(str(item.get("file_id") or "")) or {}
+                fields = row.get("fields") or {}
+                done_videos_for_scrape.append(
+                    {
+                        "target_path": final_target,
+                        "season": fields.get("season"),
+                        "episode": fields.get("episode"),
+                        "kind": row.get("kind") or "episode",
+                        "ep_title": fields.get("ep_title") or "",
+                    }
+                )
+
+        try:
+            _write_move_markers(operation_id)
+        except Exception:
+            pass
+
+        keep_empty_dirs = bool(settings.get("execution.keep_empty_dirs", False))
+        if effective_mode != "hardlink" and not keep_empty_dirs:
+            try:
+                cleanup_done_sources(
+                    [t for t in targets_done if t["status"] == "done"],
+                    group_map,
+                    media_root,
+                    low_io,
+                )
+            except Exception:
+                pass
+
+        counts = operation_item_counts(operation_id)
+        op_status = (
+            "conflict" if counts["conflict"] else ("partial" if counts["failed"] else "done")
+        )
+
+        scrape_summary: dict[str, Any] | None = None
+        if effective_scrape and done_videos_for_scrape:
+            boundary = Path(str(group.get("target") or group.get("source") or media_root))
+            first_video = Path(str(done_videos_for_scrape[0]["target_path"]))
+            show_root = infer_show_root(first_video, boundary, final_media_type)
+            res = scrape_work(
+                show_root=show_root,
+                meta=meta,
+                video_entries=done_videos_for_scrape,
+                settings=settings,
+                boundary=boundary,
+                downloader=image_downloader,
+            )
+            scrape_summary = {
+                "works_scraped": 1,
+                "nfo_written": res["nfo_written"],
+                "images_downloaded": res["images_downloaded"],
+                "skipped": res["skipped"],
+                "failed": res["failed"],
+                "errors": (res.get("errors") or [])[:10],
+            }
+            update_operation_summary(
+                operation_id,
+                {"scrape": scrape_summary, "scraped_files": res.get("files_written") or []},
+            )
+
+        finalize_operation(operation_id, op_status, build_summary(operation_id, effective_policy, groups_snapshot))
+        save_scan(saved_scan)
+
+        msg = (
+            f"入库完成（成功 {counts['done']}）"
+            if op_status == "done"
+            else (
+                f"部分目标已存在冲突（成功 {counts['done']}，冲突 {counts['conflict']}）"
+                if op_status == "conflict"
+                else f"部分文件处理失败（成功 {counts['done']}，失败 {counts['failed']}）"
+            )
+        )
+        job_summary = {
+            "counts": counts,
+            "scrape": scrape_summary,
+            "targets": targets_done[:50],
+        }
+        update_integration_job(
+            job_id,
+            status=op_status,
+            tmdb_id=final_tmdb_id,
+            bangumi_id=final_bgm_id,
+            work_title=work_title,
+            media_type=final_media_type,
+            scan_id=scan_id,
+            operation_id=operation_id,
+            message=msg,
+            summary=job_summary,
+        )
+        return {
+            "job_id": job_id,
+            "status": op_status,
+            "work": work_info,
+            "scan_id": scan_id,
+            "operation_id": operation_id,
+            "transfer_mode": effective_mode,
+            "counts": counts,
+            "scrape": scrape_summary,
+            "targets": targets_done,
+            "message": msg,
+        }
+    except IntegrationError:
+        raise
+    except (ScanError, MetadataError) as exc:
+        update_integration_job(job_id, status="failed", message=str(exc))
+        raise IntegrationError(str(exc), 400) from exc
+    except Exception as exc:
+        update_integration_job(job_id, status="failed", message=f"执行异常：{exc}")
+        raise IntegrationError(f"联动入库失败：{exc}", 500) from exc

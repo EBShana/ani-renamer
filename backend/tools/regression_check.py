@@ -4148,6 +4148,330 @@ def main() -> int:
                 "SettingsPage.tsx",
             )
 
+        # ---------------- 17. 硬链接入库、本地刮削与外部联动接口 ----------------
+        from fastapi import HTTPException
+        from app.api.routes_execute import undo as route_undo
+        from app.api.routes_integration import (
+            IngestRequest,
+            api_key_delete,
+            api_key_rotate,
+            api_key_status,
+            ingest as route_ingest,
+            jobs as route_jobs,
+        )
+        from app.core import auth as core_auth
+        from app.core.executor import execute_rows as exec_rows_hl, undo_items as undo_hl
+        from app.core.integration import run_ingest
+        from app.core.scraper import (
+            cleanup_scraped_files,
+            merge_metadata,
+            scrape_work,
+        )
+        from app.store import create_group, get_integration_job, get_operation
+        from starlette.requests import Request as StarletteRequest
+
+        def touch(path: Path, text: str = "x") -> None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+
+        # 17.1 硬链接创建、保种保留源文件与安全撤销
+        hl_src = media / "hl_dl"
+        hl_dst = media / "hl_lib"
+        hl_ep = hl_src / "Frieren" / "Frieren - 01.mkv"
+        touch(hl_ep, "video-bytes-for-hardlink")
+        hl_target = hl_dst / "葬送的芙莉莲 (2023)" / "Season 01" / "葬送的芙莉莲 - S01E01.mkv"
+        hl_groups = [{"id": "g-hl", "name": "硬链组", "source": str(hl_src), "target": str(hl_dst)}]
+        hl_rows = [
+            {
+                "seq": 1,
+                "file_id": "f0001",
+                "group_id": "g-hl",
+                "category": "video",
+                "action": "rename",
+                "status": "ok",
+                "original_path": str(hl_ep),
+                "new_path": str(hl_target),
+            }
+        ]
+        hl_done = exec_rows_hl(
+            hl_rows, hl_groups, media, "skip", keep_empty_dirs=False, transfer_mode="hardlink"
+        )
+        check(
+            "硬链接执行：目标生成同 inode 硬链接，源文件与源目录均保留",
+            hl_done[0]["status"] == "done"
+            and hl_ep.exists()
+            and hl_target.exists()
+            and os.path.samefile(hl_ep, hl_target),
+            str(hl_done),
+        )
+        hl_undo_res = undo_hl(
+            hl_done, hl_groups, media, keep_empty_dirs=False, transfer_mode="hardlink"
+        )
+        check(
+            "硬链接撤销（源文件在）：只删除目标硬链接，保留源文件继续做种",
+            hl_undo_res[0]["status"] == "done" and hl_ep.exists() and not hl_target.exists(),
+            str(hl_undo_res),
+        )
+        # 源文件已被删除时，撤销硬链接不能删掉最后一份拷贝，而是安全移回原路径
+        exec_rows_hl(hl_rows, hl_groups, media, "skip", keep_empty_dirs=False, transfer_mode="hardlink")
+        hl_ep.unlink()
+        hl_undo_last = undo_hl(
+            hl_done, hl_groups, media, keep_empty_dirs=False, transfer_mode="hardlink"
+        )
+        check(
+            "硬链接撤销（源文件已删）：自动把最后一份拷贝安全移回原路径，不丢文件",
+            hl_undo_last[0]["status"] == "done"
+            and hl_ep.exists()
+            and not hl_target.exists()
+            and hl_ep.read_text(encoding="utf-8") == "video-bytes-for-hardlink",
+            str(hl_undo_last),
+        )
+
+        # 17.2 本地刮削：混合元数据合并 + NFO/图片写入 + 跳过已存在 + 清理不删视频
+        fake_tmdb = {
+            "source": "tmdb",
+            "tmdb_id": 209867,
+            "imdb_id": "tt22248376",
+            "media_type": "tv",
+            "name": "葬送的芙莉莲",
+            "original_name": "葬送のフリーレン",
+            "year": 2023,
+            "premiered": "2023-09-29",
+            "overview": "English overview only",
+            "rating": 8.9,
+            "votes": 1200,
+            "genres": ["动画", "奇幻"],
+            "tags": [],
+            "studios": ["Madhouse"],
+            "actors": [{"name": "种崎敦美", "role": "芙莉莲", "thumb": ""}],
+            "directors": ["斋藤圭一郎"],
+            "writers": ["铃木智寻"],
+            "poster_url": "https://img.example/poster.jpg",
+            "fanart_url": "https://img.example/fanart.jpg",
+            "seasons": [{"season_number": 1, "name": "第 1 季", "poster_url": "https://img.example/s1.jpg"}],
+            "episodes": {
+                "1:1": {
+                    "season": 1,
+                    "episode": 1,
+                    "name": "The Journey's End",
+                    "overview": "",
+                    "air_date": "2023-09-29",
+                    "rating": 9.1,
+                    "still_url": "https://img.example/ep1.jpg",
+                }
+            },
+        }
+        fake_bgm = {
+            "source": "bangumi",
+            "bangumi_id": 400602,
+            "media_type": "tv",
+            "name": "葬送的芙莉莲",
+            "original_name": "葬送のフリーレン",
+            "year": 2023,
+            "premiered": "2023-09-29",
+            "overview": "打倒魔王之后的奇幻冒险物语。",
+            "rating": 8.6,
+            "votes": 9000,
+            "genres": ["动画"],
+            "tags": ["奇幻", "治愈"],
+            "studios": ["MADHOUSE"],
+            "actors": [],
+            "poster_url": "https://bgm.example/cover.jpg",
+            "fanart_url": "",
+            "seasons": [{"season_number": 1, "name": "葬送的芙莉莲", "episode_count": 28}],
+            "episodes": {
+                "1:1": {
+                    "season": 1,
+                    "episode": 1,
+                    "name": "冒险的终点",
+                    "overview": "勇者一行凯旋归来。",
+                    "air_date": "2023-09-29",
+                    "still_url": "",
+                }
+            },
+        }
+        merged_hybrid = merge_metadata(fake_tmdb, fake_bgm, "hybrid")
+        check(
+            "本地刮削合并（hybrid）：保留 TMDB 图源并自动用 Bangumi 补齐中文简介与单集标题",
+            merged_hybrid["overview"] == "打倒魔王之后的奇幻冒险物语。"
+            and merged_hybrid["episodes"]["1:1"]["name"] == "冒险的终点"
+            and merged_hybrid["poster_url"] == "https://img.example/poster.jpg"
+            and merged_hybrid["fanart_url"] == "https://img.example/fanart.jpg"
+            and merged_hybrid["tmdb_id"] == 209867
+            and merged_hybrid["bangumi_id"] == 400602,
+            str(merged_hybrid.get("overview")),
+        )
+        scrape_dir = media / "scrape_test" / "葬送的芙莉莲 (2023)"
+        scrape_vid = scrape_dir / "Season 01" / "葬送的芙莉莲 - S01E01.mkv"
+        touch(scrape_vid, "dummy-mkv")
+        fake_dl = lambda url: f"IMG:{url}".encode("utf-8")
+        scrape_settings = {
+            "scraper.write_nfo": True,
+            "scraper.download_poster": True,
+            "scraper.download_fanart": True,
+            "scraper.download_season_poster": True,
+            "scraper.download_episode_thumb": True,
+            "scraper.overwrite_existing": False,
+        }
+        sres = scrape_work(
+            scrape_dir,
+            merged_hybrid,
+            [{"target_path": str(scrape_vid), "season": 1, "episode": 1, "kind": "episode"}],
+            scrape_settings,
+            boundary=media,
+            downloader=fake_dl,
+        )
+        tv_nfo_text = (scrape_dir / "tvshow.nfo").read_text(encoding="utf-8")
+        ep_nfo_text = scrape_vid.with_suffix(".nfo").read_text(encoding="utf-8")
+        check(
+            "本地刮削写盘：tvshow.nfo、单集 nfo、主海报、背景图、季海报、单集剧照全部生成",
+            sres["nfo_written"] == 2
+            and sres["images_downloaded"] == 4
+            and "<tmdbid>209867</tmdbid>" in tv_nfo_text
+            and "<bangumiid>400602</bangumiid>" in tv_nfo_text
+            and "<title>冒险的终点</title>" in ep_nfo_text
+            and (scrape_dir / "poster.jpg").exists()
+            and (scrape_dir / "fanart.jpg").exists()
+            and (scrape_dir / "season01-poster.jpg").exists()
+            and (scrape_vid.with_name(f"{scrape_vid.stem}-thumb.jpg")).exists(),
+            str(sres),
+        )
+        sres_skip = scrape_work(
+            scrape_dir,
+            merged_hybrid,
+            [{"target_path": str(scrape_vid), "season": 1, "episode": 1, "kind": "episode"}],
+            scrape_settings,
+            boundary=media,
+            downloader=fake_dl,
+        )
+        check(
+            "本地刮削防覆盖：默认不覆盖已有 NFO 和图片",
+            sres_skip["nfo_written"] == 0 and sres_skip["images_downloaded"] == 0 and sres_skip["skipped"] == 6,
+            str(sres_skip),
+        )
+        removed_scrape = cleanup_scraped_files(
+            sres["files_written"] + [str(scrape_vid)],
+            [{"id": "g-s", "source": str(media), "target": str(media)}],
+            media,
+        )
+        check(
+            "本地刮削清理：只清掉生成的 NFO/JPG，绝不误删视频文件",
+            len(removed_scrape) == 6 and scrape_vid.exists() and not (scrape_dir / "tvshow.nfo").exists(),
+            str(removed_scrape),
+        )
+
+        # 17.3 外部联动 API Key 鉴权与全自动入库（定向扫描 + 硬链接 + 刮削 + 撤销）
+        ext_dl = media / "ext_downloads"
+        ext_lib = media / "ext_library"
+        ext_dl.mkdir(parents=True, exist_ok=True)
+        ext_lib.mkdir(parents=True, exist_ok=True)
+        ext_group = create_group({"name": "外部下载联动", "source": str(ext_dl), "target": str(ext_lib)})
+        release_dir = ext_dl / "[SubGroup] Sousou no Frieren"
+        ep1_src = release_dir / "[SubGroup] Sousou no Frieren - 01 [1080p].mkv"
+        ep1_sub = release_dir / "[SubGroup] Sousou no Frieren - 01 [1080p].zh-Hans.ass"
+        other_src = ext_dl / "Unrelated Show" / "Other - 01.mkv"
+        touch(ep1_src, "frieren-ep1-video")
+        touch(ep1_sub, "frieren-ep1-sub")
+        touch(other_src, "unrelated-video")
+
+        ingest_res = run_ingest(
+            path=str(release_dir),
+            id_type="tmdb",
+            work_id=209867,
+            bangumi_id=400602,
+            media_type="tv",
+            group_id=ext_group["id"],
+            transfer_mode="hardlink",
+            scrape=True,
+            external_ref="radarr-req-101",
+            meta_fetcher=lambda **kwargs: merged_hybrid,
+            image_downloader=fake_dl,
+        )
+        target_mkv_list = [Path(t["target_path"]) for t in ingest_res["targets"] if t["category"] == "video"]
+        target_sub_list = [Path(t["target_path"]) for t in ingest_res["targets"] if t["category"] == "subtitle"]
+        expected_mkv = target_mkv_list[0] if target_mkv_list else ext_lib / "missing.mkv"
+        expected_sub = target_sub_list[0] if target_sub_list else ext_lib / "missing.ass"
+        job_row = get_integration_job(ingest_res["job_id"])
+        op_row = get_operation(ingest_res["operation_id"])
+        check(
+            "外部联动一键入库：定向只扫目标目录，硬链接入库+伴随字幕+自动刮削+留痕",
+            ingest_res["status"] == "done"
+            and "葬送的芙莉莲 (2023)" in str(expected_mkv)
+            and "S01E01" in expected_mkv.name
+            and expected_mkv.exists()
+            and expected_sub.exists()
+            and expected_sub.name.endswith(".zh-Hans.ass")
+            and os.path.samefile(ep1_src, expected_mkv)
+            and other_src.exists()
+            and (ext_lib / "葬送的芙莉莲 (2023)" / "tvshow.nfo").exists()
+            and (ext_lib / "葬送的芙莉莲 (2023)" / "poster.jpg").exists()
+            and expected_mkv.with_suffix(".nfo").exists()
+            and job_row is not None
+            and job_row["external_ref"] == "radarr-req-101"
+            and op_row is not None
+            and op_row["summary"].get("transfer_mode") == "hardlink",
+            str(ingest_res),
+        )
+        # 重复入库同文件时，默认 skip 安全标为 conflict，不覆盖已有文件
+        dup_ingest = run_ingest(
+            path=str(release_dir),
+            id_type="bangumi",
+            work_id=400602,
+            group_id=ext_group["id"],
+            transfer_mode="hardlink",
+            scrape=False,
+            meta_fetcher=lambda **kwargs: fake_bgm,
+            image_downloader=fake_dl,
+        )
+        check(
+            "外部联动防覆盖：目标已存在时按 skip 标记冲突，不覆盖已有文件",
+            dup_ingest["status"] == "conflict" and dup_ingest["counts"]["conflict"] >= 1,
+            str(dup_ingest),
+        )
+        # 外部联动生成的执行记录同样支持网页端一键撤销（删除硬链接与刮削产物，保留源文件）
+        undo_ext = route_undo(ingest_res["operation_id"])
+        check(
+            "外部联动撤销：一键清掉目标硬链接与自动刮削文件，源文件完好保留",
+            undo_ext["counts"]["done"] >= 2
+            and ep1_src.exists()
+            and ep1_sub.exists()
+            and not expected_mkv.exists()
+            and not (ext_lib / "葬送的芙莉莲 (2023)" / "tvshow.nfo").exists(),
+            str(undo_ext),
+        )
+
+        # API Key 生成 / 鉴权拦截 / 清除
+        rotated = api_key_rotate()
+        key_val = rotated["api_key"]
+        status_now = api_key_status()
+        check(
+            "外部联动 API Key：生成与读取正常且带掩码",
+            rotated["enabled"]
+            and key_val.startswith("ani_")
+            and status_now["api_key"] == key_val
+            and "..." in status_now["masked"],
+            str(status_now),
+        )
+        req_no_key = StarletteRequest({"type": "http", "method": "POST", "path": "/api/integration/ingest", "headers": []})
+        blocked_no_key = False
+        try:
+            route_ingest(IngestRequest(path=str(release_dir), work_id=209867), req_no_key)
+        except HTTPException as exc:
+            blocked_no_key = exc.status_code == 401
+        check(
+            "外部联动鉴权：开启 API Key 后无密钥请求返回 401",
+            blocked_no_key and core_auth.verify_api_key(key_val) and not core_auth.verify_api_key("wrong"),
+            f"blocked={blocked_no_key}",
+        )
+        jobs_list = route_jobs(limit=10)["jobs"]
+        check(
+            "外部联动记录查询：返回历史联动任务列表",
+            len(jobs_list) >= 2 and any(j["id"] == ingest_res["job_id"] for j in jobs_list),
+            f"count={len(jobs_list)}",
+        )
+        api_key_delete()
+        check("外部联动 API Key：清除后关闭独立密钥校验", not core_auth.api_key_enabled(), "")
+
         passed = sum(1 for _, ok, _ in CHECKS if ok)
         total = len(CHECKS)
         print(f"\n结果：{passed}/{total} 通过")

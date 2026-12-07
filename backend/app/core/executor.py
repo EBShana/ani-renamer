@@ -6,12 +6,14 @@ v3 起每个动作都带 group_id；源路径必须属于该组的源目录，�
 
 from __future__ import annotations
 
+import errno
 import os
 import shutil
 from pathlib import Path
 from typing import Callable
 
 POLICIES = ("skip", "overwrite", "suffix")
+TRANSFER_MODES = ("move", "hardlink")
 CONFLICT_FILE_ACTIONS = ("skip", "overwrite", "suffix")
 CONFLICT_FOLDER_ACTIONS = (
     "skip",
@@ -54,6 +56,33 @@ def validate_conflict_choices(
 def normalize_policy(value: object) -> str:
     text = str(value or "").strip().lower()
     return text if text in POLICIES else "skip"
+
+
+def normalize_transfer_mode(value: object) -> str:
+    text = str(value or "").strip().lower()
+    return text if text in TRANSFER_MODES else "move"
+
+
+def _hardlink_dir(source: Path, target: Path, index: DirIndex | None = None) -> None:
+    """硬链接模式下的目录整理：逐个硬链接目录内可见文件，不改动源目录。"""
+    if index is not None:
+        index.ensure_dir(target)
+    else:
+        target.mkdir(parents=True, exist_ok=True)
+    for child in sorted(source.rglob("*")):
+        if child.is_dir():
+            continue
+        if child.name.startswith("."):
+            continue
+        relative = child.relative_to(source)
+        dest = target / relative
+        if index is not None:
+            index.ensure_dir(dest.parent)
+        else:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+        os.link(str(child), str(dest))
+        if index is not None:
+            index.remember(dest)
 
 
 def is_within(path: Path, root: Path) -> bool:
@@ -266,14 +295,16 @@ def move_one(
     treat_conflict: bool = False,
     index: DirIndex | None = None,
     resolved: tuple[Path | None, Path | None, Path, Path] | None = None,
+    transfer_mode: str = "move",
 ) -> tuple[str, Path, str]:
-    """移动单个文件或目录，返回 (done/skipped/failed/conflict, 实际目标, 说明)。
+    """移动或硬链接单个文件或目录，返回 (done/skipped/failed/conflict, 实际目标, 说明)。
 
     treat_conflict=True 时（真实执行），目标已存在且策略为跳过会返回 conflict，
     让执行记录能单独统计“待处理冲突”；撤销时保持 skipped，避免把还原失败算成冲突。
     resolved 传入已经解析好的（源, 目标, 源根目录, 目标根目录）可省掉重复 realpath；
     其中“源 / 目标”可以为 None，表示该侧根目录没有软链、直接用字符串前缀判断即可。
     """
+    mode = normalize_transfer_mode(transfer_mode)
     if target_root is None:
         target_root = source_root
     if resolved is not None:
@@ -323,11 +354,26 @@ def move_one(
             index.ensure_dir(target.parent)
         else:
             target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(source), str(target))
+        if mode == "hardlink":
+            if source.is_dir():
+                _hardlink_dir(source, target, index)
+            else:
+                os.link(str(source), str(target))
+        else:
+            shutil.move(str(source), str(target))
     except OSError as exc:
+        if mode == "hardlink":
+            if exc.errno == errno.EXDEV:
+                return (
+                    "failed",
+                    target,
+                    "硬链接失败：源目录和目标目录不在同一文件系统/挂载点，无法创建硬链接（请改用移动模式或确保在同一卷内）",
+                )
+            return "failed", target, f"硬链接失败：{exc}"
         return "failed", target, f"移动失败：{exc}"
     if index is not None:
-        index.forget(source)
+        if mode != "hardlink":
+            index.forget(source)
         index.remember(target)
     return "done", target, ""
 
@@ -448,8 +494,10 @@ def execute_rows(
     keep_empty_dirs: bool,
     dry_run: bool = False,
     progress_cb: Callable[[int, dict], None] | None = None,
+    transfer_mode: str = "move",
 ) -> list[dict]:
-    """按预览行执行改名 / 移动。只处理 action=rename 的行。"""
+    """按预览行执行改名 / 移动 / 硬链接。只处理 action=rename 的行。"""
+    mode = normalize_transfer_mode(transfer_mode)
     group_map = _group_map(groups, media_root)
     results: list[dict] = []
     done_sources: list[tuple[Path, Path]] = []
@@ -501,18 +549,22 @@ def execute_rows(
         if dry_run:
             if target.exists() and policy == "skip":
                 item["status"] = "skipped"
-                item["message"] = "目标已存在（试运行不会移动）"
+                item["message"] = "目标已存在（试运行不会改动）"
             else:
                 if target.exists() and policy == "suffix":
                     item["target_path"] = str(_suffix_target(target))
                 item["status"] = "planned"
-                item["message"] = "试运行，未真正移动"
+                item["message"] = (
+                    "试运行，未真正创建硬链接" if mode == "hardlink" else "试运行，未真正移动"
+                )
             results.append(item)
             if progress_cb:
                 progress_cb(item["seq"], item)
             continue
 
-        status, final_target, message = move_one(source, target, policy, group_source, group_target)
+        status, final_target, message = move_one(
+            source, target, policy, group_source, group_target, transfer_mode=mode
+        )
         item["status"] = status
         item["target_path"] = str(final_target)
         item["message"] = message
@@ -522,7 +574,7 @@ def execute_rows(
         if progress_cb:
             progress_cb(item["seq"], item)
 
-    if not keep_empty_dirs:
+    if mode != "hardlink" and not keep_empty_dirs:
         for source, group_source in done_sources:
             remove_empty_parents(source, group_source)
         group_dirs: set[tuple[str, Path]] = set()
@@ -549,8 +601,10 @@ def execute_item(
     media_root: Path,
     policy: str,
     index: DirIndex | None = None,
+    transfer_mode: str = "move",
 ) -> tuple[str, str, str]:
     """执行一条已经落库的执行计划（一个文件或一个目录），返回 (状态, 最终目标, 说明)。"""
+    mode = normalize_transfer_mode(transfer_mode)
     source = Path(str(item.get("original_path") or ""))
     target_text = str(item.get("target_path") or "")
     if not target_text:
@@ -590,6 +644,7 @@ def execute_item(
         treat_conflict=True,
         index=index,
         resolved=(source_r, target_r, source_root_r, target_root_r),
+        transfer_mode=mode,
     )
     if choice == "overwrite" and status == "done":
         message = "已覆盖目标（原内容已永久删除）"
@@ -624,14 +679,88 @@ def cleanup_done_sources(
         prune_empty_tree(group_dir, group_source, group_source_r, plain)
 
 
+def _undo_hardlink_one(
+    target: Path,
+    original: Path,
+    group_target: Path,
+    group_source: Path,
+    index: DirIndex | None = None,
+    resolved: tuple[Path | None, Path | None, Path, Path] | None = None,
+) -> tuple[str, Path, str]:
+    """撤销单条硬链接记录：源文件还在时只删硬链接，源文件已不在时把目标安全移回原路径。"""
+    if not target.exists():
+        return "skipped", original, "目标硬链接已不存在"
+    if target.is_dir():
+        # 文件夹硬链接：只删除源目录仍有对应文件的硬链接，剩余文件移回原路径，避免丢数据
+        removed_any = False
+        moved_any = False
+        try:
+            for child in sorted(target.rglob("*")):
+                if child.is_dir():
+                    continue
+                rel = child.relative_to(target)
+                src = original / rel
+                if src.exists():
+                    child.unlink()
+                    removed_any = True
+                else:
+                    src.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.move(str(child), str(src))
+                    moved_any = True
+            prune_empty_tree(target, group_target)
+        except OSError as exc:
+            return "failed", original, f"撤销文件夹硬链接失败：{exc}"
+        if index is not None:
+            index.forget(target)
+        if moved_any and not removed_any:
+            return "done", original, "原文件夹缺失，已安全移回原路径"
+        return "done", original, "已移除硬链接副本（原文件夹保留）"
+
+    if original.exists():
+        try:
+            same_inode = os.path.samefile(original, target)
+        except OSError:
+            same_inode = False
+        try:
+            nlink = target.stat().st_nlink
+        except OSError:
+            nlink = 0
+        if not same_inode and nlink < 2:
+            return "skipped", original, "目标文件已不是源文件的硬链接，为安全起见未删除"
+        try:
+            target.unlink()
+        except OSError as exc:
+            return "failed", original, f"删除硬链接失败：{exc}"
+        if index is not None:
+            index.forget(target)
+        return "done", original, "已删除硬链接（源文件保留）"
+
+    # 源文件已经不在了：不能直接删目标（那是最后一份拷贝），安全移回原路径
+    status, final_target, message = move_one(
+        target,
+        original,
+        "skip",
+        group_target,
+        group_source,
+        index=index,
+        resolved=resolved,
+        transfer_mode="move",
+    )
+    if status == "done":
+        return "done", final_target, "源文件已不存在，已安全将目标移回原路径"
+    return status, final_target, message
+
+
 def undo_items(
     items: list[dict],
     groups: list[dict],
     media_root: Path,
     keep_empty_dirs: bool = True,
     low_io: bool = False,
+    transfer_mode: str = "move",
 ) -> list[dict]:
-    """按逆序把已执行的文件移回原路径。"""
+    """按逆序撤销已执行的条目：移动模式移回原路径，硬链接模式安全删除目标硬链接。"""
+    mode = normalize_transfer_mode(transfer_mode)
     group_map = _group_map(groups, media_root)
     # 还原时也复用目录名单：同一条目标目录里的多个文件不再逐个 stat / 列目录。
     # 空目录清理仍逐条判断：目录可能后面才变空，不能像结束时那样提前缓存“非空”。
@@ -672,15 +801,25 @@ def undo_items(
                 }
             )
             continue
-        status, final_target, message = move_one(
-            target,
-            original,
-            "skip",
-            group_target,
-            group_source,
-            index=index,
-            resolved=(target_r, original_r, target_root_r, source_root_r),
-        )
+        if mode == "hardlink":
+            status, final_target, message = _undo_hardlink_one(
+                target,
+                original,
+                group_target,
+                group_source,
+                index=index,
+                resolved=(target_r, original_r, target_root_r, source_root_r),
+            )
+        else:
+            status, final_target, message = move_one(
+                target,
+                original,
+                "skip",
+                group_target,
+                group_source,
+                index=index,
+                resolved=(target_r, original_r, target_root_r, source_root_r),
+            )
         results.append(
             {
                 "file_id": item.get("file_id"),

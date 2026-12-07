@@ -7,7 +7,7 @@ from pydantic import BaseModel
 
 from ..config import read_api_key
 from ..core import auth
-from ..core.integration import IntegrationError, run_ingest
+from ..core.integration import IntegrationError, run_ingest, submit_ingest_async
 from ..store import get_integration_job, list_integration_jobs
 
 router = APIRouter(prefix="/integration")
@@ -42,6 +42,8 @@ class IngestRequest(BaseModel):
     scrape: bool | None = None
     conflict_policy: str | None = None
     dry_run: bool = False
+    async_mode: bool = False
+    webhook_url: str = ""
     external_ref: str = ""
 
 
@@ -75,24 +77,28 @@ def api_key_delete() -> dict:
 def ingest(payload: IngestRequest, request: Request) -> dict:
     """外部工具一键入库接口：传入路径 + TMDB/Bangumi ID，完成匹配、硬链接/移动重命名与刮削。"""
     _require_integration_auth(request)
+    kwargs = dict(
+        path=payload.path,
+        id_type=payload.id_type,
+        work_id=payload.work_id,
+        tmdb_id=payload.tmdb_id,
+        bangumi_id=payload.bangumi_id,
+        media_type=payload.media_type,
+        season=payload.season,
+        group_id=payload.group_id,
+        target_dir=payload.target_dir,
+        naming_preset_id=payload.naming_preset_id,
+        transfer_mode=payload.transfer_mode,
+        scrape=payload.scrape,
+        conflict_policy=payload.conflict_policy,
+        dry_run=payload.dry_run,
+        external_ref=payload.external_ref,
+        webhook_url=payload.webhook_url,
+    )
     try:
-        return run_ingest(
-            path=payload.path,
-            id_type=payload.id_type,
-            work_id=payload.work_id,
-            tmdb_id=payload.tmdb_id,
-            bangumi_id=payload.bangumi_id,
-            media_type=payload.media_type,
-            season=payload.season,
-            group_id=payload.group_id,
-            target_dir=payload.target_dir,
-            naming_preset_id=payload.naming_preset_id,
-            transfer_mode=payload.transfer_mode,
-            scrape=payload.scrape,
-            conflict_policy=payload.conflict_policy,
-            dry_run=payload.dry_run,
-            external_ref=payload.external_ref,
-        )
+        if payload.async_mode and not payload.dry_run:
+            return submit_ingest_async(**kwargs)
+        return run_ingest(**kwargs)
     except IntegrationError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
 

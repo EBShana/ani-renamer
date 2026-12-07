@@ -959,33 +959,86 @@ export default function ScanPage({
               }
             />
           ) : (
-            <Collapse
-              activeKey={openGroupKeys}
-              onChange={(keys) =>
-                setOpenGroupKeys(Array.isArray(keys) ? keys.map(String) : [String(keys)])
-              }
-              items={groupedEntries.map(({ key, label, entries }) => {
-                const ids = entries.map((entry) => entry.entry_id);
-                const picked = ids.filter((id) => checkedSet.has(id)).length;
-                return {
-                  key,
-                  label: (
-                    <Space>
-                      <Text strong>{label}</Text>
-                      <Tag>{entries.length} 项</Tag>
-                      {picked > 0 && <Tag color="blue">已选 {picked}</Tag>}
-                    </Space>
-                  ),
-                  children: (
-                    <>
-                      <Checkbox
-                        checked={picked === ids.length}
-                        indeterminate={picked > 0 && picked < ids.length}
-                        onChange={(event) => toggleMany(ids, event.target.checked)}
-                        style={{ marginBottom: 8 }}
-                      >
-                        全选本组（{ids.length} 项）
-                      </Checkbox>
+            <>
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 10,
+                  flexWrap: "wrap",
+                  padding: "7px 12px",
+                  marginBottom: 8,
+                  borderRadius: 8,
+                  background: "var(--ani-subtle)",
+                  border: "1px solid var(--ani-border)",
+                }}
+              >
+                <Checkbox
+                  checked={scanEntries.length > 0 && filteredChecked === scanEntries.length}
+                  indeterminate={filteredChecked > 0 && filteredChecked < scanEntries.length}
+                  onChange={(event) =>
+                    toggleMany(
+                      scanEntries.map((entry) => entry.entry_id),
+                      event.target.checked,
+                    )
+                  }
+                >
+                  <Text strong style={{ fontSize: 13 }}>
+                    全选当前列表
+                  </Text>
+                  <Text type="secondary" style={{ marginLeft: 8, fontSize: 12 }}>
+                    已选 {filteredChecked} / {scanEntries.length} 项（共 {groupedEntries.length} 组）
+                  </Text>
+                </Checkbox>
+                <Space size={6}>
+                  <Button
+                    size="small"
+                    type="link"
+                    style={{ paddingInline: 4 }}
+                    onClick={() => setOpenGroupKeys(groupedEntries.map((group) => group.key))}
+                  >
+                    全部展开
+                  </Button>
+                  <Button
+                    size="small"
+                    type="link"
+                    style={{ paddingInline: 4 }}
+                    onClick={() => setOpenGroupKeys([])}
+                  >
+                    全部折叠
+                  </Button>
+                </Space>
+              </div>
+              <Collapse
+                activeKey={openGroupKeys}
+                onChange={(keys) =>
+                  setOpenGroupKeys(Array.isArray(keys) ? keys.map(String) : [String(keys)])
+                }
+                items={groupedEntries.map(({ key, label, entries }) => {
+                  const ids = entries.map((entry) => entry.entry_id);
+                  const picked = ids.filter((id) => checkedSet.has(id)).length;
+                  return {
+                    key,
+                    label: (
+                      <Space size={8} wrap>
+                        <span onClick={(event) => event.stopPropagation()}>
+                          <Checkbox
+                            checked={ids.length > 0 && picked === ids.length}
+                            indeterminate={picked > 0 && picked < ids.length}
+                            onChange={(event) => toggleMany(ids, event.target.checked)}
+                          />
+                        </span>
+                        <Text strong>{label}</Text>
+                        <Tag style={{ marginInlineEnd: 0 }}>{entries.length} 项</Tag>
+                        {picked > 0 && (
+                          <Tag color="blue" style={{ marginInlineEnd: 0 }}>
+                            已选 {picked}
+                          </Tag>
+                        )}
+                      </Space>
+                    ),
+                    children: (
                       <Table
                         rowKey="entry_id"
                         size="small"
@@ -1019,11 +1072,11 @@ export default function ScanPage({
                         }}
                         locale={{ emptyText: <Empty description="没有匹配的条目" /> }}
                       />
-                    </>
-                  ),
-                };
-              })}
-            />
+                    ),
+                  };
+                })}
+              />
+            </>
           )}
         </Card>
       )}

@@ -152,6 +152,8 @@ export default function SettingsPage() {
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<ProviderTestResult | null>(null);
+  const [aiTesting, setAiTesting] = useState(false);
+  const [aiTestResult, setAiTestResult] = useState<ProviderTestResult | null>(null);
   const [ruleModalOpen, setRuleModalOpen] = useState(false);
   const [editingRule, setEditingRule] = useState<RuleInfo | null>(null);
   const [ruleDraft, setRuleDraft] = useState<RuleInput>(EMPTY_RULE);
@@ -259,6 +261,23 @@ export default function SettingsPage() {
       message.error(`测试失败：${(error as Error).message}`);
     } finally {
       setTesting(false);
+    }
+  };
+
+  const handleAiTest = async () => {
+    setAiTesting(true);
+    try {
+      const result = await api.aiTest({
+        ai_base_url: String(values["providers.ai_base_url"] ?? ""),
+        ai_model: String(values["providers.ai_model"] ?? ""),
+        ai_api_key: String(values["providers.ai_api_key"] ?? ""),
+        proxy_url: String(values["providers.proxy_url"] ?? ""),
+      });
+      setAiTestResult(result);
+    } catch (error) {
+      message.error(`测试失败：${(error as Error).message}`);
+    } finally {
+      setAiTesting(false);
     }
   };
 
@@ -888,6 +907,9 @@ export default function SettingsPage() {
                 <Button icon={<ApiOutlined />} loading={testing} onClick={handleTest}>
                   测试 TMDB 连通性
                 </Button>
+                <Button icon={<ApiOutlined />} loading={aiTesting} onClick={handleAiTest}>
+                  测试 AI 连通性
+                </Button>
                 <Text type="secondary" style={{ fontSize: 12 }}>
                   容器连宿主机代理请填 http://host.docker.internal:端口
                 </Text>
@@ -900,6 +922,17 @@ export default function SettingsPage() {
                   description={
                     testResult.detail ||
                     (testResult.proxy ? "本次通过代理连接 TMDB" : "本次为直连")
+                  }
+                />
+              )}
+              {aiTestResult && (
+                <Alert
+                  type={aiTestResult.ok ? "success" : "error"}
+                  showIcon
+                  message={aiTestResult.message}
+                  description={
+                    aiTestResult.detail ||
+                    (aiTestResult.proxy ? "本次通过代理连接 AI 接口" : "本次为直连")
                   }
                 />
               )}

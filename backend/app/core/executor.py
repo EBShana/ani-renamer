@@ -12,6 +12,8 @@ import shutil
 from pathlib import Path
 from typing import Callable
 
+from .throttle import sleep_jitter_ms
+
 POLICIES = ("skip", "overwrite", "suffix")
 TRANSFER_MODES = ("move", "hardlink")
 CONFLICT_FILE_ACTIONS = ("skip", "overwrite", "suffix")
@@ -758,6 +760,7 @@ def undo_items(
     keep_empty_dirs: bool = True,
     low_io: bool = False,
     transfer_mode: str = "move",
+    item_delay_ms: int = 0,
 ) -> list[dict]:
     """按逆序撤销已执行的条目：移动模式移回原路径，硬链接模式安全删除目标硬链接。"""
     mode = normalize_transfer_mode(transfer_mode)
@@ -832,4 +835,6 @@ def undo_items(
         )
         if status == "done" and not keep_empty_dirs:
             remove_empty_parents(target, group_target)
+        if item_delay_ms > 0:
+            sleep_jitter_ms(item_delay_ms)
     return results

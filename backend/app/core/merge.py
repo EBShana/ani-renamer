@@ -22,21 +22,72 @@ def season_state(scan: dict) -> dict:
     return state
 
 
+def _official_season_count(info: object) -> int:
+    if not isinstance(info, dict):
+        return 0
+    count = 0
+    for item in info.get("seasons") or []:
+        if not isinstance(item, dict):
+            continue
+        try:
+            number = int(item.get("season_number"))
+        except (TypeError, ValueError):
+            continue
+        if number >= 1:
+            count += 1
+    return count
+
+
 def merge_same_work(scan: dict) -> list[dict]:
-    """把 tmdb_id + media_type 都相同的作品组合并成一个组。"""
+    """把 tmdb_id + media_type 相同的作品组合并成一个组。
+
+    对多季剧集（TMDB 正式季 ≥ 2）做保护：
+    - 季号未确定（pending / choice 为空）的组不自动合并，保留独立分组让用户或季号分配分别选季；
+    - 已确定季号的组只与“同一季”的来源合并，不同季（如 S01 / S02 / S03）保持各自独立，避免合并后季号串季或撞集。
+    """
     groups = build_groups(scan.get("files") or [])
     state = season_state(scan)
-    buckets: dict[tuple[str, str], list[dict]] = {}
+
+    # 先找出所有属于多季剧集的 tmdb_id（只要任一成员带 ≥2 个正式季即可确认）
+    multi_season_tmdb: set[str] = set()
+    for group in groups:
+        match = group.get("match") or {}
+        tmdb_id = str(match.get("tmdb_id") or "").strip()
+        media_type = str(match.get("media_type") or "").strip()
+        if not tmdb_id or media_type != "tv":
+            continue
+        info = state.get(group["group_id"])
+        if (
+            isinstance(info, dict)
+            and str(info.get("tmdb_id") or "") == tmdb_id
+            and _official_season_count(info) >= 2
+        ):
+            multi_season_tmdb.add(tmdb_id)
+
+    buckets: dict[tuple[str, str, int | None], list[dict]] = {}
     for group in groups:
         match = group.get("match") or {}
         tmdb_id = str(match.get("tmdb_id") or "").strip()
         if not tmdb_id:
             continue
         media_type = str(match.get("media_type") or "").strip()
-        buckets.setdefault((tmdb_id, media_type), []).append(group)
+        if media_type == "tv" and tmdb_id in multi_season_tmdb:
+            info = state.get(group["group_id"])
+            choice = (
+                info.get("choice")
+                if isinstance(info, dict)
+                and str(info.get("tmdb_id") or "") == tmdb_id
+                and isinstance(info.get("choice"), int)
+                else None
+            )
+            if choice is None:
+                continue
+            buckets.setdefault((tmdb_id, media_type, choice), []).append(group)
+        else:
+            buckets.setdefault((tmdb_id, media_type, None), []).append(group)
 
     merged: list[dict] = []
-    for (tmdb_id, media_type), members in buckets.items():
+    for (tmdb_id, media_type, _season_key), members in buckets.items():
         if len(members) < 2:
             continue
 

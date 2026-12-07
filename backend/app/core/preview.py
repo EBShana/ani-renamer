@@ -38,6 +38,7 @@ from .preview_helpers import (
     _group_for,
     _groups_of,
     _rel_parts,
+    _season_number,
     _season_override_for,
     _split_rel,
     load_preset,
@@ -70,6 +71,77 @@ def _lookup_confirmed_special_dir(
     return None
 
 
+def _episode_scope_key(
+    row: dict,
+    season_state: dict,
+    settings: dict,
+) -> tuple[str, str, int]:
+    """同一目录组 + 同一作品 + 同一季，作为集号自动对齐位数的统计范围。"""
+    gid = str(row.get("group_id") or "")
+    identify = row.get("identify") if isinstance(row.get("identify"), dict) else None
+    work_key = str((identify or {}).get("work_id") or "").strip() or str(row.get("parent") or "")
+    override = _season_override_for(row, season_state)
+    season = override if isinstance(override, int) else _season_number(row, "episode", settings)
+    return gid, work_key, season
+
+
+def _parse_int_episode(value: object) -> int | None:
+    if isinstance(value, bool) or value is None or value == "":
+        return None
+    if isinstance(value, int):
+        return value if value > 0 else None
+    text = str(value).strip()
+    if text.isdigit():
+        num = int(text)
+        return num if num > 0 else None
+    return None
+
+
+def _compute_episode_widths(
+    all_files: list[dict],
+    season_state: dict,
+    settings: dict,
+) -> dict[tuple[str, str, int], int]:
+    """按“同作品同季”统计最大集号：达到 100 集及以上时返回对应位数（3 位、4 位等）。"""
+    if not bool(settings.get("naming.auto_episode_padding", True)):
+        return {}
+    max_by_scope: dict[tuple[str, str, int], int] = {}
+    for row in all_files:
+        if row.get("category") != "video" or row.get("kind") != "episode":
+            continue
+        if row.get("collection"):
+            continue
+        ep = _parse_int_episode(row.get("episode"))
+        if ep is None:
+            ep = _parse_int_episode((row.get("fields") or {}).get("episode"))
+        if ep is None:
+            continue
+        key = _episode_scope_key(row, season_state, settings)
+        if ep > max_by_scope.get(key, 0):
+            max_by_scope[key] = ep
+
+    # 如果已匹配 TMDB 且该季总集数 >= 100（例如目前只下载了前 20 集），也按该季总集数对齐
+    for key in list(max_by_scope.keys()):
+        _, work_key, season = key
+        state = season_state.get(work_key) if isinstance(season_state, dict) else None
+        if not isinstance(state, dict):
+            continue
+        for season_info in state.get("seasons") or []:
+            if not isinstance(season_info, dict):
+                continue
+            if season_info.get("season_number") == season:
+                count = _parse_int_episode(season_info.get("episode_count"))
+                if count and count > max_by_scope[key]:
+                    max_by_scope[key] = count
+                break
+
+    return {
+        key: len(str(max_ep))
+        for key, max_ep in max_by_scope.items()
+        if max_ep >= 100
+    }
+
+
 def build_preview(
     scan_payload: dict,
     preset: dict,
@@ -82,7 +154,8 @@ def build_preview(
 ) -> dict:
     templates = merge_templates(preset, templates_override)
     groups = _groups_of(scan_payload, settings)
-    rows = scan_payload.get("files", [])
+    all_scan_files = scan_payload.get("files", [])
+    rows = all_scan_files
     if file_ids is not None:
         selected = set(file_ids)
         rows = [row for row in rows if row["id"] in selected]
@@ -122,6 +195,8 @@ def build_preview(
         if isinstance(decision, dict) and str(decision.get("title") or "").strip():
             confirmed_dirs[(gid, rel)] = decision
 
+    episode_widths = _compute_episode_widths(all_scan_files, season_state, settings)
+
     for row in video_rows:
         group = _group_for(row, groups)
         if row.get("collection"):
@@ -137,6 +212,11 @@ def build_preview(
             continue
         kind = row["kind"] if row["kind"] in templates else "episode"
         template = templates.get(kind) or templates.get("episode")
+        ep_width = (
+            episode_widths.get(_episode_scope_key(row, season_state, settings), 0)
+            if kind == "episode"
+            else 0
+        )
         built[row["id"]] = _build_video(
             row,
             kind,
@@ -145,6 +225,7 @@ def build_preview(
             group,
             _season_override_for(row, season_state),
             exists_cache=exists_cache,
+            episode_width=ep_width,
         )
 
     _resolve_special_collisions(

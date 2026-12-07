@@ -47,7 +47,13 @@ def _parse_tokens(pattern: str) -> tuple[list[tuple], list[str]]:
     return list(tokens), list(errors)
 
 
-def _format_value(value: object, spec: str, key: str, errors: list[str]) -> str:
+def _format_value(
+    value: object,
+    spec: str,
+    key: str,
+    errors: list[str],
+    min_widths: dict[str, int] | None = None,
+) -> str:
     if value is None or value == "":
         return EMPTY
     text = str(value)
@@ -60,6 +66,11 @@ def _format_value(value: object, spec: str, key: str, errors: list[str]) -> str:
     padding = FORMAT_SPEC_RE.fullmatch(spec)
     if padding:
         width = int(padding.group(1))
+        if min_widths and key in min_widths:
+            try:
+                width = max(width, int(min_widths[key]))
+            except (TypeError, ValueError):
+                pass
         return text.zfill(width) if text.isdigit() else text
     errors.append(f"变量 {{{key}}} 的格式说明「{spec}」不受支持")
     return text
@@ -78,7 +89,12 @@ def _cleanup(text: str) -> str:
     return value
 
 
-def render_pattern(pattern: str, fields: dict, settings: dict) -> tuple[str, list[str]]:
+def render_pattern(
+    pattern: str,
+    fields: dict,
+    settings: dict,
+    min_widths: dict[str, int] | None = None,
+) -> tuple[str, list[str]]:
     if not pattern or not pattern.strip():
         return "", ["模板为空"]
     tokens, errors = _parse_tokens(pattern)
@@ -92,7 +108,7 @@ def render_pattern(pattern: str, fields: dict, settings: dict) -> tuple[str, lis
             errors.append(f"未知变量 {{{key}}}")
             chunks.append(EMPTY)
             continue
-        chunks.append(_format_value(fields.get(key, ""), spec, key, errors))
+        chunks.append(_format_value(fields.get(key, ""), spec, key, errors, min_widths))
     return _cleanup("".join(chunks)), errors
 
 
@@ -155,10 +171,11 @@ def build_filename(
     row: dict,
     template: dict,
     settings: dict,
+    min_widths: dict[str, int] | None = None,
 ) -> tuple[str, list[str], list[str]]:
     """只渲染文件名（v3 起目录结构由系统自动生成）。"""
     pattern = str(template.get("pattern", "")).strip()
-    rendered, errors = render_pattern(pattern, row.get("fields", {}), settings)
+    rendered, errors = render_pattern(pattern, row.get("fields", {}), settings, min_widths)
     warnings: list[str] = []
     ext = str(row.get("fields", {}).get("ext", ""))
     auto_ext = settings.get("naming.auto_append_ext", True) and "{ext}" not in pattern and ext

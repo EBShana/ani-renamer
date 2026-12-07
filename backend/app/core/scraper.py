@@ -1,11 +1,9 @@
 """本地刮削模块：生成 Jellyfin / Emby / Kodi 标准 NFO 与下载海报/背景图/季海报/单集剧照。
 
-文字信息支持三种策略（设置项 scraper.metadata_source）：
-- hybrid（默认推荐）：TMDB 做骨架和图源；如果关联了 Bangumi 条目，自动补齐中文简介、
-  单集中文标题、二次元标签与声优，同时在 NFO 中保留 TMDB ID 与 Bangumi ID。
-- tmdb：全部以 TMDB 为准。
-- bangumi：文字（简介、单集名、评分、标签、声优/制作公司）优先用 Bangumi，
-  TMDB 负责补齐分季结构和高清图片。
+支持按字段独立配置来源（TMDB 优先 / Bangumi 优先 / 仅 TMDB / 仅 Bangumi / 合并）：
+- 标题、简介、单集标题与简介、评分、类型与标签、声优/制作人员、主海报、季海报各自独立选择；
+- 背景图（fanart.jpg）与单集剧照（-thumb.jpg）由 TMDB 提供；
+- NFO 内会同时保留 TMDB ID 与 Bangumi ID。
 """
 
 from __future__ import annotations
@@ -17,6 +15,7 @@ from typing import Any, Callable
 
 from .executor import is_within
 from .lexicon import SPECIAL_SEASON_FOLDER_NAMES
+from .throttle import item_delay_ms as configured_item_delay_ms, sleep_jitter_ms
 from .metadata import (
     MetadataError,
     download_binary,
@@ -24,11 +23,23 @@ from .metadata import (
     fetch_movie_full,
     fetch_tv_full,
     name_language_order,
+    resolve_bangumi_from_tmdb,
     resolve_display_name,
     resolve_tmdb_from_bangumi,
 )
 
 METADATA_SOURCES = ("hybrid", "tmdb", "bangumi")
+FIELD_SOURCE_OPTIONS = ("tmdb_first", "bangumi_first", "tmdb", "bangumi", "merge")
+DEFAULT_FIELD_SOURCES: dict[str, str] = {
+    "title": "tmdb_first",
+    "overview": "bangumi_first",
+    "episodes": "bangumi_first",
+    "rating": "bangumi_first",
+    "tags": "merge",
+    "credits": "bangumi_first",
+    "poster": "tmdb_first",
+    "season_poster": "tmdb_first",
+}
 _SEASON_DIR_RE = re.compile(r"^(?:season\s*\d+|s\d{1,2}|specials?)$", re.IGNORECASE)
 _HAS_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 
@@ -36,6 +47,46 @@ _HAS_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 def normalize_metadata_source(value: object) -> str:
     text = str(value or "").strip().lower()
     return text if text in METADATA_SOURCES else "hybrid"
+
+
+def _normalize_field_source(value: object, default: str) -> str:
+    text = str(value or "").strip().lower()
+    return text if text in FIELD_SOURCE_OPTIONS else default
+
+
+def field_sources_from_settings(settings: dict[str, Any] | None) -> dict[str, str]:
+    values = settings or {}
+    return {
+        key: _normalize_field_source(values.get(f"scraper.source_{key}"), default)
+        for key, default in DEFAULT_FIELD_SOURCES.items()
+    }
+
+
+def _sources_for_legacy_mode(mode: str) -> dict[str, str]:
+    m = normalize_metadata_source(mode)
+    if m == "tmdb":
+        return {key: "tmdb" for key in DEFAULT_FIELD_SOURCES}
+    if m == "bangumi":
+        return {
+            "title": "bangumi_first",
+            "overview": "bangumi_first",
+            "episodes": "bangumi_first",
+            "rating": "bangumi_first",
+            "tags": "merge",
+            "credits": "bangumi_first",
+            "poster": "tmdb_first",
+            "season_poster": "tmdb_first",
+        }
+    return {
+        "title": "tmdb_first",
+        "overview": "tmdb_first",
+        "episodes": "tmdb_first",
+        "rating": "tmdb_first",
+        "tags": "merge",
+        "credits": "tmdb_first",
+        "poster": "tmdb_first",
+        "season_poster": "tmdb_first",
+    }
 
 
 def _to_int(value: object) -> int | None:
@@ -56,41 +107,51 @@ def _has_cjk(text: str) -> bool:
     return bool(_HAS_CJK_RE.search(text or ""))
 
 
+def _pick_text(t_val: object, b_val: object, policy: str, prefer_cjk: bool = True) -> str:
+    t = str(t_val or "").strip()
+    b = str(b_val or "").strip()
+    if policy == "tmdb":
+        return t
+    if policy == "bangumi":
+        return b
+    if policy == "bangumi_first":
+        return b or t
+    # tmdb_first：优先 TMDB；如开启 prefer_cjk 且 TMDB 为空或无中文时用 Bangumi 补齐
+    if t and (not prefer_cjk or _has_cjk(t) or not b):
+        return t
+    return b or t
+
+
+def _pick_list(t_val: list, b_val: list, policy: str) -> list:
+    if policy == "tmdb":
+        return list(t_val)
+    if policy == "bangumi":
+        return list(b_val)
+    if policy == "bangumi_first":
+        return list(b_val) if b_val else list(t_val)
+    if policy == "merge":
+        merged = list(t_val)
+        for item in b_val:
+            if item and item not in merged:
+                merged.append(item)
+        return merged
+    return list(t_val) if t_val else list(b_val)
+
+
 def _merge_episode(
     tmdb_ep: dict | None,
     bgm_ep: dict | None,
-    mode: str,
+    ep_policy: str,
 ) -> dict:
-    """合并单集信息；图片（still_url）始终优先取 TMDB。"""
+    """合并单集信息；单集剧照（still_url）始终取 TMDB。"""
     t = tmdb_ep or {}
     b = bgm_ep or {}
-    if mode == "tmdb":
-        return dict(t)
-    if mode == "bangumi":
-        return {
-            "season": t.get("season", b.get("season")),
-            "episode": t.get("episode", b.get("episode")),
-            "name": b.get("name") or t.get("name") or "",
-            "overview": b.get("overview") or t.get("overview") or "",
-            "air_date": b.get("air_date") or t.get("air_date") or "",
-            "rating": t.get("rating") or b.get("rating") or 0.0,
-            "votes": t.get("votes") or b.get("votes") or 0,
-            "runtime": t.get("runtime") or b.get("runtime") or 0,
-            "still_url": t.get("still_url") or b.get("still_url") or "",
-        }
-    # hybrid：TMDB 缺中文标题或简介时用 Bangumi 补齐
-    t_name = str(t.get("name") or "").strip()
-    b_name = str(b.get("name") or "").strip()
-    t_ov = str(t.get("overview") or "").strip()
-    b_ov = str(b.get("overview") or "").strip()
-    name = t_name if (t_name and (_has_cjk(t_name) or not b_name)) else (b_name or t_name)
-    overview = t_ov if (t_ov and (_has_cjk(t_ov) or not b_ov)) else (b_ov or t_ov)
     return {
         "season": t.get("season", b.get("season")),
         "episode": t.get("episode", b.get("episode")),
-        "name": name,
-        "overview": overview,
-        "air_date": t.get("air_date") or b.get("air_date") or "",
+        "name": _pick_text(t.get("name"), b.get("name"), ep_policy, prefer_cjk=True),
+        "overview": _pick_text(t.get("overview"), b.get("overview"), ep_policy, prefer_cjk=True),
+        "air_date": _pick_text(t.get("air_date"), b.get("air_date"), ep_policy, prefer_cjk=False),
         "rating": t.get("rating") or b.get("rating") or 0.0,
         "votes": t.get("votes") or b.get("votes") or 0,
         "runtime": t.get("runtime") or b.get("runtime") or 0,
@@ -103,23 +164,28 @@ def merge_metadata(
     bgm_meta: dict | None,
     source_mode: str = "hybrid",
     season_for_bgm: int | None = None,
+    field_sources: dict[str, str] | None = None,
 ) -> dict:
-    """按选定策略合并 TMDB 与 Bangumi 元数据。
+    """按逐项来源配置合并 TMDB 与 Bangumi 元数据（同时兼容旧版 source_mode 参数）。
 
-    图片源始终以 TMDB 为主力（主海报、背景图、季海报、剧照），TMDB 缺图时才用 Bangumi 封面兜底。
     Bangumi 单集没有多季概念（默认写在 1:ep），如果传入了 season_for_bgm（如第 2 季），
     会把 Bangumi 的本篇单集映射到该季号上，方便精准补全多季作品的单集标题与简介。
     """
-    mode = normalize_metadata_source(source_mode)
     if tmdb_meta is None and bgm_meta is None:
         return {}
     if tmdb_meta is None:
         return dict(bgm_meta or {})
-    if bgm_meta is None or mode == "tmdb":
-        result = dict(tmdb_meta)
-        if bgm_meta and bgm_meta.get("bangumi_id"):
-            result["bangumi_id"] = bgm_meta["bangumi_id"]
-        return result
+    if bgm_meta is None:
+        return dict(tmdb_meta)
+
+    sources = (
+        {
+            key: _normalize_field_source(field_sources.get(key), default)
+            for key, default in DEFAULT_FIELD_SOURCES.items()
+        }
+        if field_sources is not None
+        else _sources_for_legacy_mode(source_mode)
+    )
 
     t = tmdb_meta
     b = bgm_meta
@@ -139,57 +205,56 @@ def merge_metadata(
         mapped_s = 0 if s_num == 0 else target_season
         bgm_eps_mapped[f"{mapped_s}:{e_num}"] = {**ep, "season": mapped_s, "episode": e_num}
 
-    all_ep_keys = set((t.get("episodes") or {}).keys()) | set(bgm_eps_mapped.keys())
+    ep_policy = sources["episodes"]
+    all_ep_keys = set((t.get("episodes") or {}).keys()) | (
+        set(bgm_eps_mapped.keys()) if ep_policy != "tmdb" else set()
+    )
     merged_eps = {
-        key: _merge_episode((t.get("episodes") or {}).get(key), bgm_eps_mapped.get(key), mode)
+        key: _merge_episode((t.get("episodes") or {}).get(key), bgm_eps_mapped.get(key), ep_policy)
         for key in all_ep_keys
     }
 
-    # 季列表以 TMDB 为骨架；缺季海报时如果刚好对应 Bangumi 所在季，可用 Bangumi 封面补位
+    # 季海报来源
+    season_poster_policy = sources["season_poster"]
     seasons = [dict(item) for item in (t.get("seasons") or []) if isinstance(item, dict)]
-    if b.get("poster_url"):
-        for item in seasons:
-            if int(item.get("season_number") or 0) == target_season and not item.get("poster_url"):
-                item["poster_url"] = b["poster_url"]
+    bgm_poster = str(b.get("poster_url") or "").strip()
+    for item in seasons:
+        if int(item.get("season_number") or 0) == target_season:
+            item["poster_url"] = _pick_text(
+                item.get("poster_url"), bgm_poster, season_poster_policy, prefer_cjk=False
+            )
 
-    # 合并 genres / tags / studios / actors
-    genres = list(t.get("genres") or [])
-    for g in b.get("genres") or []:
-        if g and g not in genres:
-            genres.append(g)
-    tags = list(t.get("tags") or [])
-    for tag in b.get("tags") or []:
-        if tag and tag not in tags:
-            tags.append(tag)
+    # 类型与标签
+    tag_policy = sources["tags"]
+    genres = _pick_list(list(t.get("genres") or []), list(b.get("genres") or []), tag_policy)
+    tags = _pick_list(list(t.get("tags") or []), list(b.get("tags") or []), tag_policy)
 
-    t_overview = str(t.get("overview") or "").strip()
-    b_overview = str(b.get("overview") or "").strip()
+    # 标题与简介
+    name = _pick_text(t.get("name"), b.get("name"), sources["title"], prefer_cjk=True)
+    overview = _pick_text(t.get("overview"), b.get("overview"), sources["overview"], prefer_cjk=True)
 
-    if mode == "bangumi":
-        name = str(b.get("name") or t.get("name") or "").strip()
-        overview = b_overview or t_overview
-        rating = float(b.get("rating") or t.get("rating") or 0)
-        votes = int(b.get("votes") or t.get("votes") or 0)
-        studios = list(b.get("studios") or t.get("studios") or [])
-        actors = list(b.get("actors") or t.get("actors") or [])
-        directors = list(b.get("directors") or t.get("directors") or [])
-        writers = list(b.get("writers") or t.get("writers") or [])
+    # 评分与投票数
+    rating_policy = sources["rating"]
+    t_rating, t_votes = float(t.get("rating") or 0), int(t.get("votes") or 0)
+    b_rating, b_votes = float(b.get("rating") or 0), int(b.get("votes") or 0)
+    if rating_policy == "tmdb":
+        rating, votes = t_rating, t_votes
+    elif rating_policy == "bangumi":
+        rating, votes = b_rating, b_votes
+    elif rating_policy == "bangumi_first":
+        rating, votes = (b_rating, b_votes) if b_rating > 0 else (t_rating, t_votes)
     else:
-        # hybrid
-        t_name = str(t.get("name") or "").strip()
-        b_name = str(b.get("name") or "").strip()
-        name = t_name if (t_name and (_has_cjk(t_name) or not b_name)) else (b_name or t_name)
-        overview = (
-            t_overview
-            if (t_overview and (_has_cjk(t_overview) or not b_overview))
-            else (b_overview or t_overview)
-        )
-        rating = float(t.get("rating") or b.get("rating") or 0)
-        votes = int(t.get("votes") or b.get("votes") or 0)
-        studios = list(t.get("studios") or b.get("studios") or [])
-        actors = list(t.get("actors") or b.get("actors") or [])
-        directors = list(t.get("directors") or b.get("directors") or [])
-        writers = list(t.get("writers") or b.get("writers") or [])
+        rating, votes = (t_rating, t_votes) if t_rating > 0 else (b_rating, b_votes)
+
+    # 声优 / 制作人员
+    credits_policy = sources["credits"]
+    studios = _pick_list(list(t.get("studios") or []), list(b.get("studios") or []), credits_policy)
+    actors = _pick_list(list(t.get("actors") or []), list(b.get("actors") or []), credits_policy)
+    directors = _pick_list(list(t.get("directors") or []), list(b.get("directors") or []), credits_policy)
+    writers = _pick_list(list(t.get("writers") or []), list(b.get("writers") or []), credits_policy)
+
+    # 主海报来源（背景图始终取 TMDB）
+    poster_url = _pick_text(t.get("poster_url"), b.get("poster_url"), sources["poster"], prefer_cjk=False)
 
     return {
         **t,
@@ -207,8 +272,7 @@ def merge_metadata(
         "actors": actors,
         "directors": directors,
         "writers": writers,
-        # 图片源：TMDB 为首选，缺失才用 Bangumi 封面兜底
-        "poster_url": str(t.get("poster_url") or b.get("poster_url") or "").strip(),
+        "poster_url": poster_url,
         "fanart_url": str(t.get("fanart_url") or "").strip(),
         "seasons": seasons,
         "episodes": merged_eps,
@@ -431,6 +495,7 @@ def scrape_work(
     dl_season_poster = bool(settings.get("scraper.download_season_poster", True))
     dl_ep_thumb = bool(settings.get("scraper.download_episode_thumb", True))
     overwrite = bool(settings.get("scraper.overwrite_existing", False))
+    per_write_delay = configured_item_delay_ms(settings)
     media_type = str(meta.get("media_type") or "tv")
 
     stats = {
@@ -449,6 +514,8 @@ def scrape_work(
                 stats["nfo_written"] += 1
             else:
                 stats["images_downloaded"] += 1
+            if per_write_delay > 0:
+                sleep_jitter_ms(per_write_delay)
         elif status == "skipped":
             stats["skipped"] += 1
         else:
@@ -545,11 +612,16 @@ def fetch_merged_metadata(
     settings: dict[str, Any],
     season_for_bgm: int | None = None,
 ) -> dict:
-    """按设置拉取并合并 TMDB / Bangumi 完整元数据；支持只传其中任意一个 ID。"""
+    """按逐项来源配置拉取并合并 TMDB / Bangumi 完整元数据；支持只传其中任意一个 ID。"""
     api_key = str(settings.get("providers.tmdb_api_key") or "").strip()
     language = str(settings.get("providers.tmdb_lang") or "zh-CN").strip() or "zh-CN"
     bgm_token = str(settings.get("providers.bangumi_token") or "").strip()
-    mode = normalize_metadata_source(settings.get("scraper.metadata_source"))
+    sources = field_sources_from_settings(settings)
+    wants_bangumi = any(policy != "tmdb" for policy in sources.values())
+    wants_tmdb = any(policy != "bangumi" for policy in sources.values()) or bool(
+        settings.get("scraper.download_fanart", True)
+        or settings.get("scraper.download_episode_thumb", True)
+    )
 
     bgm_meta: dict | None = None
     if bangumi_id:
@@ -560,8 +632,8 @@ def fetch_merged_metadata(
     resolved_tmdb_id = int(tmdb_id) if tmdb_id else None
     resolved_media_type = media_type or "tv"
 
-    # 只传了 Bangumi ID 时，如果配置了 TMDB API Key，尝试自动映射 TMDB 以补齐分季和高清图
-    if not resolved_tmdb_id and bgm_meta is not None and api_key:
+    # 只传了 Bangumi ID 时，如果需要 TMDB 字段或图片且配置了 API Key，尝试自动映射 TMDB
+    if not resolved_tmdb_id and bgm_meta is not None and api_key and wants_tmdb:
         mapped = resolve_tmdb_from_bangumi(bgm_meta, api_key, language)
         if mapped is not None:
             resolved_tmdb_id = int(mapped["id"])
@@ -577,12 +649,26 @@ def fetch_merged_metadata(
             tmdb_meta, api_key, name_language_order(settings), language
         )
 
+    # 只匹配了 TMDB 时，如果用户有任意字段选了 Bangumi，尝试自动反查 Bangumi 补齐（查不到静默回退）
+    if bgm_meta is None and tmdb_meta is not None and wants_bangumi:
+        auto_bgm_id = resolve_bangumi_from_tmdb(tmdb_meta, bgm_token)
+        if auto_bgm_id:
+            try:
+                bgm_meta = fetch_bangumi_subject(auto_bgm_id, bgm_token)
+            except MetadataError:
+                bgm_meta = None
+
     if tmdb_meta is None and bgm_meta is None:
         if resolved_tmdb_id and not api_key:
             raise MetadataError("请先在设置页填写 TMDB API Key")
         raise MetadataError("缺少可用的 TMDB ID 或 Bangumi ID，无法刮削")
 
-    return merge_metadata(tmdb_meta, bgm_meta, mode, season_for_bgm=season_for_bgm)
+    return merge_metadata(
+        tmdb_meta,
+        bgm_meta,
+        season_for_bgm=season_for_bgm,
+        field_sources=sources,
+    )
 
 
 def scrape_operation(

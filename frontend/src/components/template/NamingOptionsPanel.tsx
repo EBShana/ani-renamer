@@ -8,6 +8,13 @@ interface Props {
   onUpdateConfig: (patch: Record<string, unknown>) => void;
 }
 
+const gridStyle: CSSProperties = {
+  display: "grid",
+  gridTemplateColumns: "repeat(auto-fill, minmax(320px, 1fr))",
+  gap: "10px 24px",
+  alignItems: "center",
+};
+
 const rowStyle: CSSProperties = {
   display: "flex",
   alignItems: "center",
@@ -17,13 +24,13 @@ const rowStyle: CSSProperties = {
 };
 
 const labelStyle: CSSProperties = {
-  minWidth: 136,
+  minWidth: 120,
   flex: "0 0 auto",
   fontSize: 13,
 };
 
 const controlStyle: CSSProperties = {
-  flex: "1 1 190px",
+  flex: "1 1 180px",
   maxWidth: 280,
 };
 
@@ -31,60 +38,70 @@ const controlStyle: CSSProperties = {
 export default function NamingOptionsPanel({ configValues, onUpdateConfig }: Props) {
   return (
     <>
-      <Divider style={{ margin: "12px 0 8px" }}>
+      <Divider style={{ margin: "12px 0 10px" }}>
         <Text type="secondary" style={{ fontSize: 12 }}>
           命名选项（随命名预设保存）
         </Text>
       </Divider>
       <Space direction="vertical" size={10} style={{ width: "100%" }}>
-        <div style={rowStyle}>
-          <Text type="secondary" style={labelStyle}>
-            特典目录名
-          </Text>
-          <Input
-            key={`specials-${String(configValues["naming.specials_dir"])}`}
-            style={controlStyle}
-            placeholder="默认 Season 00"
-            defaultValue={String(configValues["naming.specials_dir"] ?? "Season 00")}
-            onBlur={(event) => onUpdateConfig({ "naming.specials_dir": event.target.value })}
-            onPressEnter={(event) => (event.target as HTMLInputElement).blur()}
-          />
-        </div>
-        <Checkbox
-          checked={Boolean(configValues["naming.preserve_structure"])}
-          onChange={(event) =>
-            onUpdateConfig({ "naming.preserve_structure": event.target.checked })
-          }
-        >
-          保留原目录结构（只重命名文件，不生成作品和季目录）
-        </Checkbox>
-        <div style={rowStyle}>
-          <Text type="secondary" style={labelStyle}>
-            电影目录布局
-          </Text>
-          <Select
-            style={controlStyle}
-            value={String(configValues["naming.movie_layout"] ?? "folder")}
-            onChange={(value) => onUpdateConfig({ "naming.movie_layout": value })}
-            options={[
-              { value: "folder", label: "放在作品文件夹内" },
-              { value: "special", label: "放进特典季目录" },
-            ]}
-          />
-        </div>
-        <div style={rowStyle}>
-          <Text type="secondary" style={labelStyle}>
-            特典视频处理
-          </Text>
-          <Select
-            style={controlStyle}
-            value={String(configValues["execution.special_video_policy"] ?? "root")}
-            onChange={(value) => onUpdateConfig({ "execution.special_video_policy": value })}
-            options={[
-              { value: "root", label: "整目录带走（内部不改名）" },
-              { value: "season", label: "进 Season 00 按特典模板改名" },
-            ]}
-          />
+        <div style={gridStyle}>
+          <div style={rowStyle}>
+            <Text type="secondary" style={labelStyle}>
+              特典目录名
+            </Text>
+            <Input
+              key={`specials-${String(configValues["naming.specials_dir"])}`}
+              style={controlStyle}
+              placeholder="默认 Season 00"
+              defaultValue={String(configValues["naming.specials_dir"] ?? "Season 00")}
+              onBlur={(event) => onUpdateConfig({ "naming.specials_dir": event.target.value })}
+              onPressEnter={(event) => (event.target as HTMLInputElement).blur()}
+            />
+          </div>
+          <div style={rowStyle}>
+            <Text type="secondary" style={labelStyle}>
+              电影目录布局
+            </Text>
+            <Select
+              style={controlStyle}
+              value={String(configValues["naming.movie_layout"] ?? "folder")}
+              onChange={(value) => onUpdateConfig({ "naming.movie_layout": value })}
+              options={[
+                { value: "folder", label: "放在作品文件夹内" },
+                { value: "special", label: "放进特典季目录" },
+              ]}
+            />
+          </div>
+          <div style={rowStyle}>
+            <Text type="secondary" style={labelStyle}>
+              特典视频处理
+            </Text>
+            <Select
+              style={controlStyle}
+              value={String(configValues["execution.special_video_policy"] ?? "root")}
+              onChange={(value) => onUpdateConfig({ "execution.special_video_policy": value })}
+              options={[
+                { value: "root", label: "整目录带走（内部不改名）" },
+                { value: "season", label: "进 Season 00 按特典模板改名" },
+              ]}
+            />
+          </div>
+          <Checkbox
+            checked={Boolean(configValues["naming.preserve_structure"])}
+            onChange={(event) =>
+              onUpdateConfig({ "naming.preserve_structure": event.target.checked })
+            }
+          >
+            保留原目录结构（只重命名文件，不生成作品和季目录）
+          </Checkbox>
+          <Checkbox
+            checked={configValues["naming.auto_episode_padding"] !== false}
+            onChange={(event) =>
+              onUpdateConfig({ "naming.auto_episode_padding": event.target.checked })
+            }
+          >
+            集号位数自动对齐（同季 ≥100 集时自动用 E001 等三/四位数）
+          </Checkbox>
         </div>
 
         <Collapse
@@ -95,7 +112,7 @@ export default function NamingOptionsPanel({ configValues, onUpdateConfig }: Pro
               key: "more-naming",
               label: <Text type="secondary">更多命名选项</Text>,
               children: (
-                <Space direction="vertical" size={10} style={{ width: "100%" }}>
+                <div style={gridStyle}>
                   <div style={rowStyle}>
                     <Text type="secondary" style={labelStyle}>
                       字幕处理方式
@@ -237,7 +254,7 @@ export default function NamingOptionsPanel({ configValues, onUpdateConfig }: Pro
                       ]}
                     />
                   </div>
-                </Space>
+                </div>
               ),
             },
           ]}

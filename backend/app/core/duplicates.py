@@ -64,6 +64,10 @@ def _resolution_of(row: dict) -> str:
     return str((row.get("fields") or {}).get("resolution") or "").strip().lower()
 
 
+def _edition_of(row: dict) -> str:
+    return str((row.get("fields") or {}).get("edition") or "").strip()
+
+
 def group_key(row: dict) -> str:
     ident = row.get("identify") if isinstance(row.get("identify"), dict) else {}
     work_id = str(ident.get("work_id") or "")
@@ -97,8 +101,10 @@ def _classify(rows: list[dict]) -> tuple[str, str, str]:
     parents = {_parent(row.get("rel_path")) for row in rows}
     versions = {_version_of(row) for row in rows}
     resolutions = {_resolution_of(row) for row in rows}
+    editions = {_edition_of(row) for row in rows}
     non_empty_versions = {value for value in versions if value}
     non_empty_resolutions = {value for value in resolutions if value}
+    non_empty_editions = {value for value in editions if value}
     names = "、".join(str(row.get("filename") or "") for row in rows[:5])
     if len(parents) > 1:
         return (
@@ -106,14 +112,14 @@ def _classify(rows: list[dict]) -> tuple[str, str, str]:
             "同作品多来源",
             f"同一个集号出现在 {len(parents)} 个不同文件夹里（{names}），可能是同一部作品有多个来源目录",
         )
-    if non_empty_versions or len(non_empty_resolutions) >= 2:
+    if non_empty_versions or len(non_empty_resolutions) >= 2 or len(non_empty_editions) >= 2:
         marks = "、".join(
-            sorted(non_empty_versions) + sorted(non_empty_resolutions)
+            sorted(non_empty_versions) + sorted(non_empty_editions) + sorted(non_empty_resolutions)
         ) or "版本标记"
         return (
             "multi_version",
             "同集多版本",
-            f"同一个文件夹里有多份同集文件（{marks}），通常是不同版本或不同清晰度",
+            f"同一个文件夹里有多份同集文件（{marks}），通常是不同剪辑版、修正版或不同清晰度",
         )
     return (
         "parse_error",
@@ -145,6 +151,7 @@ def describe_groups(files: list[dict], decisions: dict | None = None) -> list[di
                     "group_id": str(row.get("group_id") or ""),
                     "version": _version_of(row),
                     "resolution": _resolution_of(row),
+                    "edition": _edition_of(row),
                     "excluded": str(row.get("id") or "") in excluded,
                     "reason": str(ident.get("reason") or ""),
                 }

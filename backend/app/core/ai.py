@@ -90,6 +90,82 @@ def _message_text(content: Any) -> str:
     return ""
 
 
+def test_ai_connectivity(
+    base_url: str = "",
+    model: str = "",
+    api_key: str = "",
+    proxy_url: str = "",
+) -> dict:
+    """测试 OpenAI 兼容 AI 接口连通性与密钥有效性，返回可读中文结果。"""
+    base = str(base_url or "").strip()
+    mdl = str(model or "").strip()
+    key = str(api_key or "").strip()
+    proxy = str(proxy_url or "").strip()
+    if not base:
+        return {"ok": False, "message": "还没填 AI 接口地址", "detail": "请先在上方填写 OpenAI 兼容接口地址", "proxy": bool(proxy)}
+    if not mdl:
+        return {"ok": False, "message": "还没填 AI 模型名", "detail": "请先在上方填写要调用的模型名", "proxy": bool(proxy)}
+    try:
+        url = _endpoint(base)
+    except AiError as exc:
+        return {"ok": False, "message": "接口地址格式不对", "detail": str(exc), "proxy": bool(proxy)}
+
+    body = json.dumps(
+        {
+            "model": mdl,
+            "messages": [{"role": "user", "content": "Reply OK"}],
+            "max_tokens": 8,
+            "temperature": 0,
+            "stream": False,
+        },
+        ensure_ascii=False,
+    ).encode("utf-8")
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "User-Agent": USER_AGENT,
+    }
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+    request = urllib.request.Request(url, data=body, method="POST", headers=headers)
+    try:
+        opener = _build_opener(proxy)
+        with opener.open(request, timeout=25) as response:
+            raw = response.read().decode("utf-8", errors="replace")
+            data = json.loads(raw)
+            choices = data.get("choices") or []
+            if choices:
+                return {
+                    "ok": True,
+                    "message": f"AI 接口连得通（模型：{mdl}）",
+                    "detail": "本次通过代理连接" if proxy else "本次为直连",
+                    "proxy": bool(proxy),
+                }
+            return {
+                "ok": False,
+                "message": "AI 接口返回了意外格式",
+                "detail": "没有返回 choices 字段，请检查接口地址是否为 OpenAI 兼容格式",
+                "proxy": bool(proxy),
+            }
+    except MetadataError as exc:
+        return {"ok": False, "message": "代理配置有误", "detail": str(exc), "proxy": bool(proxy)}
+    except urllib.error.HTTPError as exc:
+        if exc.code in (401, 403):
+            return {"ok": False, "message": "连得通，但 AI API Key 无效或无权限", "detail": f"HTTP {exc.code}", "proxy": bool(proxy)}
+        if exc.code == 404:
+            return {"ok": False, "message": "接口地址或模型名不存在", "detail": "请检查接口路径（通常以 /v1 结尾）和模型名拼写", "proxy": bool(proxy)}
+        if exc.code == 429:
+            return {"ok": True, "message": "连得通，但额度不足或被限流", "detail": "HTTP 429", "proxy": bool(proxy)}
+        return {"ok": False, "message": f"AI 接口返回错误（HTTP {exc.code}）", "detail": "", "proxy": bool(proxy)}
+    except urllib.error.URLError as exc:
+        reason = _redact(str(exc.reason), proxy, key)
+        return {"ok": False, "message": "连不通 AI 接口", "detail": _network_hint(reason), "proxy": bool(proxy)}
+    except TimeoutError:
+        return {"ok": False, "message": "连接 AI 接口超时", "detail": "请检查网络或代理设置", "proxy": bool(proxy)}
+    except (ValueError, OSError) as exc:
+        return {"ok": False, "message": "测试 AI 失败", "detail": _redact(str(exc), proxy, key), "proxy": bool(proxy)}
+
+
 def _chat(messages: list[dict], settings: dict) -> str:
     """发一次 chat completions 请求，返回文字内容；错误统一转成 AiError。"""
     base = str(settings.get("providers.ai_base_url") or "")

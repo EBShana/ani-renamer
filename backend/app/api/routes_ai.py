@@ -17,6 +17,7 @@ from ..core.ai import (
     suggest_match,
     suggest_season,
     suggest_special,
+    test_ai_connectivity,
 )
 from ..core.identify import assign_rows
 from ..core.pattern_ai import apply_pattern, propose, record_decision
@@ -52,6 +53,40 @@ def _scan_or_404(scan_id: str) -> dict:
 def read_ai_status() -> dict:
     """返回 AI 是否可用；不包含地址和 Key。"""
     return ai_status()
+
+
+class AiTestRequest(BaseModel):
+    ai_base_url: str | None = None
+    ai_model: str | None = None
+    ai_api_key: str | None = None
+    proxy_url: str | None = None
+
+
+@router.post("/ai/test")
+def test_ai(payload: AiTestRequest | None = None) -> dict:
+    """用界面当前填写或已保存的参数测试 AI 接口连通性。"""
+    settings = load_settings()
+    base = (
+        payload.ai_base_url
+        if payload and payload.ai_base_url is not None
+        else str(settings.get("providers.ai_base_url") or "")
+    )
+    model = (
+        payload.ai_model
+        if payload and payload.ai_model is not None
+        else str(settings.get("providers.ai_model") or "")
+    )
+    key = (
+        payload.ai_api_key
+        if payload and payload.ai_api_key is not None
+        else str(settings.get("providers.ai_api_key") or "")
+    )
+    proxy = (
+        payload.proxy_url
+        if payload and payload.proxy_url is not None
+        else str(settings.get("providers.proxy_url") or "")
+    )
+    return test_ai_connectivity(base, model, key, proxy)
 
 
 class IdentifySuggestRequest(BaseModel):

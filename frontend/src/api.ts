@@ -678,6 +678,17 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  aiTest: (payload: {
+    ai_base_url?: string;
+    ai_model?: string;
+    ai_api_key?: string;
+    proxy_url?: string;
+  }) =>
+    request<ProviderTestResult>("/ai/test", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
   rules: () => request<{ rules: RuleInfo[]; note?: string }>("/rules"),
 
   createRule: (payload: RuleInput) =>

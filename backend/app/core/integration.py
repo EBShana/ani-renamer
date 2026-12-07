@@ -11,6 +11,10 @@
 
 from __future__ import annotations
 
+import json
+import threading
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any, Callable
 
@@ -36,12 +40,13 @@ from .executor import (
     normalize_policy,
     normalize_transfer_mode,
 )
-from .metadata import MetadataError, download_binary
+from .metadata import USER_AGENT, MetadataError, download_binary
 from .operations import _write_move_markers, build_plan, build_summary, create_operation
 from .preview import build_preview, load_preset
 from .scan_store import put_scan, save_scan
 from .scanner import ScanError, resolve_entry, scan_target_path
 from .scraper import fetch_merged_metadata, infer_show_root, scrape_work
+from .throttle import item_delay_ms as configured_item_delay_ms, sleep_jitter_ms
 
 
 class IntegrationError(Exception):
@@ -219,6 +224,39 @@ def _bind_scan_to_metadata(
             }
 
 
+def _validate_webhook_url(url: str) -> str:
+    cleaned = str(url or "").strip()
+    if not cleaned:
+        return ""
+    if not cleaned.startswith(("http://", "https://")):
+        raise IntegrationError("webhook_url 必须以 http:// 或 https:// 开头", 400)
+    return cleaned
+
+
+def deliver_webhook(url: str, payload: dict[str, Any], timeout: int = 10) -> dict[str, Any]:
+    """向外部内容库管理工具发送完成回调通知（失败不抛出，记录在任务摘要里）。"""
+    target = str(url or "").strip()
+    if not target:
+        return {"sent": False, "status": 0, "error": ""}
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(
+        target,
+        data=body,
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "User-Agent": USER_AGENT,
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return {"sent": True, "status": int(getattr(resp, "status", 200)), "error": ""}
+    except urllib.error.HTTPError as exc:
+        return {"sent": False, "status": int(exc.code), "error": f"HTTP {exc.code}"}
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        return {"sent": False, "status": 0, "error": str(exc)}
+
+
 def run_ingest(
     *,
     path: str,
@@ -236,8 +274,11 @@ def run_ingest(
     conflict_policy: str | None = None,
     dry_run: bool = False,
     external_ref: str = "",
+    webhook_url: str = "",
+    existing_job_id: str = "",
     meta_fetcher: Callable[..., dict] | None = None,
     image_downloader: Callable[[str], bytes] = download_binary,
+    webhook_sender: Callable[[str, dict[str, Any]], dict[str, Any]] = deliver_webhook,
 ) -> dict[str, Any]:
     """执行一次完整的外部联动入库：定向扫描 → 绑定作品 ID → 预览 → 硬链接/移动 → 本地刮削。"""
     settings = load_settings()
@@ -274,6 +315,7 @@ def run_ingest(
     effective_policy = normalize_policy(
         conflict_policy if conflict_policy is not None else settings.get("execution.conflict_policy", "skip")
     )
+    clean_webhook = _validate_webhook_url(webhook_url)
 
     try:
         resolved_path = resolve_entry(path, media_root)
@@ -286,21 +328,47 @@ def run_ingest(
     if preset is None:
         raise IntegrationError("没有可用的命名预设", 500)
 
-    job = create_integration_job(
-        source_path=str(resolved_path),
-        id_type="bangumi" if (resolved_bgm and not resolved_tmdb) else "tmdb",
-        work_id=str(resolved_tmdb or resolved_bgm),
-        tmdb_id=resolved_tmdb,
-        bangumi_id=resolved_bgm,
-        media_type=media_type or "tv",
-        season=season,
-        transfer_mode=effective_mode,
-        scrape=effective_scrape,
-        external_ref=external_ref,
-        status="running",
-        message="正在扫描并获取元数据",
-    )
-    job_id = str(job["id"])
+    if existing_job_id:
+        job_id = existing_job_id
+        update_integration_job(job_id, status="running", message="正在扫描并获取元数据")
+    else:
+        job = create_integration_job(
+            source_path=str(resolved_path),
+            id_type="bangumi" if (resolved_bgm and not resolved_tmdb) else "tmdb",
+            work_id=str(resolved_tmdb or resolved_bgm),
+            tmdb_id=resolved_tmdb,
+            bangumi_id=resolved_bgm,
+            media_type=media_type or "tv",
+            season=season,
+            transfer_mode=effective_mode,
+            scrape=effective_scrape,
+            external_ref=external_ref,
+            status="running",
+            message="正在扫描并获取元数据",
+        )
+        job_id = str(job["id"])
+
+    def _notify(result_payload: dict[str, Any]) -> dict[str, Any]:
+        if not clean_webhook:
+            return result_payload
+        cb_res = webhook_sender(
+            clean_webhook,
+            {
+                "event": "integration.ingest.completed",
+                "job_id": job_id,
+                "external_ref": external_ref,
+                "status": result_payload.get("status"),
+                "work": result_payload.get("work"),
+                "operation_id": result_payload.get("operation_id"),
+                "scan_id": result_payload.get("scan_id"),
+                "transfer_mode": effective_mode,
+                "counts": result_payload.get("counts"),
+                "scrape": result_payload.get("scrape"),
+                "message": result_payload.get("message") or "",
+            },
+        )
+        result_payload["webhook"] = cb_res
+        return result_payload
 
     try:
         rules = list_rules()
@@ -413,17 +481,19 @@ def run_ingest(
                 message="预览发现目标路径冲突，已拦截等待人工处理",
                 summary=summary_payload,
             )
-            return {
-                "job_id": job_id,
-                "status": "needs_attention",
-                "work": work_info,
-                "scan_id": scan_id,
-                "operation_id": None,
-                "transfer_mode": effective_mode,
-                "message": "预览发现目标路径冲突，已拦截等待人工处理",
-                "preview": preview_summary,
-                "errors": err_msgs[:20],
-            }
+            return _notify(
+                {
+                    "job_id": job_id,
+                    "status": "needs_attention",
+                    "work": work_info,
+                    "scan_id": scan_id,
+                    "operation_id": None,
+                    "transfer_mode": effective_mode,
+                    "message": "预览发现目标路径冲突，已拦截等待人工处理",
+                    "preview": preview_summary,
+                    "errors": err_msgs[:20],
+                }
+            )
 
         plan = build_plan(preview_rows)
         if not plan:
@@ -471,6 +541,7 @@ def run_ingest(
         # 同步逐条执行（单作品一般 1~24 集，硬链接毫秒级完成，方便外部工具直接拿到结果）
         group_map = build_group_map(groups_snapshot, media_root)
         low_io = bool(settings.get("execution.network_drive_mode"))
+        per_item_delay = configured_item_delay_ms(settings)
         index = DirIndex(low_io=low_io)
         op_now = get_operation(operation_id) or {}
         targets_done: list[dict[str, Any]] = []
@@ -516,6 +587,8 @@ def run_ingest(
                         "ep_title": fields.get("ep_title") or "",
                     }
                 )
+            if per_item_delay > 0:
+                sleep_jitter_ms(per_item_delay)
 
         try:
             _write_move_markers(operation_id)
@@ -594,23 +667,113 @@ def run_ingest(
             message=msg,
             summary=job_summary,
         )
-        return {
-            "job_id": job_id,
-            "status": op_status,
-            "work": work_info,
-            "scan_id": scan_id,
-            "operation_id": operation_id,
-            "transfer_mode": effective_mode,
-            "counts": counts,
-            "scrape": scrape_summary,
-            "targets": targets_done,
-            "message": msg,
-        }
-    except IntegrationError:
+        return _notify(
+            {
+                "job_id": job_id,
+                "status": op_status,
+                "work": work_info,
+                "scan_id": scan_id,
+                "operation_id": operation_id,
+                "transfer_mode": effective_mode,
+                "counts": counts,
+                "scrape": scrape_summary,
+                "targets": targets_done,
+                "message": msg,
+            }
+        )
+    except IntegrationError as exc:
+        if clean_webhook:
+            _notify({"status": "failed", "message": str(exc)})
         raise
     except (ScanError, MetadataError) as exc:
         update_integration_job(job_id, status="failed", message=str(exc))
+        if clean_webhook:
+            _notify({"status": "failed", "message": str(exc)})
         raise IntegrationError(str(exc), 400) from exc
     except Exception as exc:
         update_integration_job(job_id, status="failed", message=f"执行异常：{exc}")
+        if clean_webhook:
+            _notify({"status": "failed", "message": f"执行异常：{exc}"})
         raise IntegrationError(f"联动入库失败：{exc}", 500) from exc
+
+
+def submit_ingest_async(**kwargs: Any) -> dict[str, Any]:
+    """异步提交外部联动入库任务：先做前置校验并建单返回 job_id，再在后台线程执行并回调 webhook。"""
+    settings = load_settings()
+    media_root = get_media_root()
+    norm_type = str(kwargs.get("id_type") or "tmdb").strip().lower()
+    if norm_type in ("bgm", "bangumi"):
+        norm_type = "bangumi"
+    elif norm_type not in ("tmdb", "bangumi"):
+        raise IntegrationError(f"不支持的 id_type：{kwargs.get('id_type')}（仅支持 tmdb 或 bangumi）", 400)
+
+    resolved_tmdb = int(kwargs["tmdb_id"]) if kwargs.get("tmdb_id") else None
+    resolved_bgm = int(kwargs["bangumi_id"]) if kwargs.get("bangumi_id") else None
+    work_id = kwargs.get("work_id")
+    if work_id is not None and str(work_id).strip():
+        try:
+            numeric = int(str(work_id).strip())
+        except ValueError as exc:
+            raise IntegrationError(f"作品 ID 必须是数字：{work_id}", 400) from exc
+        if norm_type == "bangumi":
+            resolved_bgm = resolved_bgm or numeric
+        else:
+            resolved_tmdb = resolved_tmdb or numeric
+    if not resolved_tmdb and not resolved_bgm:
+        raise IntegrationError("请提供作品 ID（tmdb_id / bangumi_id 或 id_type + work_id）", 400)
+
+    _validate_webhook_url(str(kwargs.get("webhook_url") or ""))
+    try:
+        resolved_path = resolve_entry(str(kwargs.get("path") or ""), media_root)
+    except ScanError as exc:
+        raise IntegrationError(str(exc), 400) from exc
+    resolve_group_for_path(
+        resolved_path,
+        media_root,
+        group_id=str(kwargs.get("group_id") or ""),
+        target_dir=str(kwargs.get("target_dir") or ""),
+    )
+
+    effective_mode = normalize_transfer_mode(
+        kwargs.get("transfer_mode")
+        if kwargs.get("transfer_mode") is not None
+        else settings.get("execution.transfer_mode", "move")
+    )
+    effective_scrape = (
+        bool(kwargs["scrape"])
+        if kwargs.get("scrape") is not None
+        else bool(settings.get("scraper.enabled", False))
+    )
+    job = create_integration_job(
+        source_path=str(resolved_path),
+        id_type="bangumi" if (resolved_bgm and not resolved_tmdb) else "tmdb",
+        work_id=str(resolved_tmdb or resolved_bgm),
+        tmdb_id=resolved_tmdb,
+        bangumi_id=resolved_bgm,
+        media_type=str(kwargs.get("media_type") or "tv"),
+        season=kwargs.get("season"),
+        transfer_mode=effective_mode,
+        scrape=effective_scrape,
+        external_ref=str(kwargs.get("external_ref") or ""),
+        status="queued",
+        message="已进入后台队列，等待处理",
+    )
+    job_id = str(job["id"])
+
+    def _worker() -> None:
+        try:
+            run_ingest(**kwargs, existing_job_id=job_id)
+        except Exception:
+            # 异常已由 run_ingest 写入任务表与 webhook，后台线程静默退出即可
+            pass
+
+    thread = threading.Thread(target=_worker, name=f"ingest-{job_id}", daemon=True)
+    thread.start()
+    return {
+        "job_id": job_id,
+        "status": "queued",
+        "async_mode": True,
+        "transfer_mode": effective_mode,
+        "scrape": effective_scrape,
+        "message": "任务已提交到后台执行，可通过 /api/integration/jobs/{job_id} 查询进度",
+    }

@@ -4472,6 +4472,350 @@ def main() -> int:
         api_key_delete()
         check("外部联动 API Key：清除后关闭独立密钥校验", not core_auth.api_key_enabled(), "")
 
+        # ---------------- 18. 难例解析、版本标签、网盘限速、异步联动与 AI 连通测试 ----------------
+        import time
+        from app.config import NETWORK_DRIVE_DEFAULTS, load_settings as load_cfg_18, save_settings as save_cfg_18
+        from app.core.ai import test_ai_connectivity
+        from app.core.duplicates import describe_groups as desc_dups_18
+        from app.core.identify import apply_identification as apply_id_18
+        from app.core.integration import submit_ingest_async
+        from app.core.parser import clean_dir_title as clean_title_18
+        from app.core.scanner import scan_groups as scan_18
+        from app.core.techname import extract_edition
+        from app.core.throttle import is_rate_limit_error, item_delay_ms, scan_dir_delay_ms
+
+        # 18.1 压制标签清洗 + {edition} 提取
+        cleaned_mothra = clean_title_18(
+            "[DBD-Raws][4K_SDR+Remastered][摩斯拉 1961][2160P+1080P][UHDBDRip][HEVC-10bit][简繁外挂][FLACx4][MKV]"
+        )
+        cleaned_eva = clean_title_18(
+            "Neon Genesis Evangelion_TV+Film+Manga+CD+Other_dub jpn sub chs (2026-10-26)"
+        )
+        check(
+            "压制标签清洗：UHDBDRip / 简繁外挂 / FLACx4 与 _TV+Film+... 后缀全部洗净",
+            cleaned_mothra == "摩斯拉" and cleaned_eva == "Neon Genesis Evangelion",
+            f"mothra={cleaned_mothra!r}, eva={cleaned_eva!r}",
+        )
+        ed_air = extract_edition("Neon Genesis Evangelion. TV (2003) 21 (On Air); BD_1080P_h264_aac")
+        ed_vid = extract_edition("Neon Genesis Evangelion. TV (2003) 21 (Video); BD_1080P_h264_aac")
+        ed_ver = extract_edition("[DBD-Raws][4K Remastered][Mothra][Toho Champion Festival.Ver][1080P]")
+        check(
+            "版本标签提取：On Air / Video / Festival.Ver 准确识别为 edition",
+            ed_air == "On Air" and ed_vid == "Video" and ed_ver == "Toho Champion Festival Ver",
+            f"{ed_air!r} / {ed_vid!r} / {ed_ver!r}",
+        )
+
+        # 18.2 难例综合：分号集号 + 双版本归为 multi_version + 中文外层/英文内层特典合组 + 特典映像/图集跳过
+        hard_root = media / "hard_cases"
+        touch(hard_root / "奇蛋物语" / "[VCB] Wonder Egg Priority [1080p]" / "[VCB] Wonder Egg Priority [01][1080p].mkv")
+        touch(hard_root / "奇蛋物语" / "SPs" / "[VCB] Wonder Egg Priority [NCOP][1080p].mkv")
+        touch(hard_root / "[DBD-Raws][摩斯拉 1961][UHDBDRip]" / "图集" / "[DBD-Raws][Mothra][Images][01].mkv")
+        touch(hard_root / "[DBD-Raws][摩斯拉 1961][UHDBDRip]" / "特典映像" / "[DBD-Raws][Mothra][Tokuten][01].mkv")
+        eva_tv_dir = hard_root / "Neon Genesis Evangelion_TV+Film_dub jpn (2026-10-26)" / "TV (1S26E+4E)_BDrip_1080P"
+        touch(eva_tv_dir / "Neon Genesis Evangelion. TV (2003) 21 (On Air); BD_1080P_h264_aac.mkv")
+        touch(eva_tv_dir / "Neon Genesis Evangelion. TV (2003) 21 (Video); BD_1080P_h264_aac.mkv")
+        hard_group = {"id": "g-hard", "name": "难例组", "source": str(hard_root), "target": str(hard_root)}
+        hard_scan = scan_18([hard_group], media, load_cfg_18(), list_rules())
+        apply_id_18(hard_scan, [], load_cfg_18(), [])
+        wep_wids = {
+            (r.get("identify") or {}).get("work_id")
+            for r in hard_scan["files"]
+            if "奇蛋物语" in str(r.get("rel_path") or "") and r.get("category") == "video"
+        }
+        ignored_paths = {item["path"] for item in hard_scan.get("ignored_dirs") or []}
+        hard_dups = desc_dups_18(hard_scan["files"])
+        eva_dup = next((d for d in hard_dups if d["episode"] == 21), None)
+        check(
+            "难例识别护栏：奇蛋物语特典自动合组、图集/特典映像归特典、EVA 21 双版本判为同集多版本",
+            len(wep_wids) == 1
+            and "" not in wep_wids
+            and any(p.endswith("/图集") for p in ignored_paths)
+            and any(p.endswith("/特典映像") for p in ignored_paths)
+            and eva_dup is not None
+            and eva_dup["kind"] == "multi_version"
+            and {f.get("edition") for f in eva_dup["files"]} == {"On Air", "Video"},
+            f"wep={wep_wids}, ignored={ignored_paths}, eva_dup={eva_dup}",
+        )
+
+        # 18.3 网盘防风控限速默认值与限流识别
+        saved_net = save_cfg_18({"execution.network_drive_mode": True})
+        check(
+            "网盘模式升级：开启后自动写入单文件间隔与扫描目录间隔默认值",
+            item_delay_ms(saved_net) == NETWORK_DRIVE_DEFAULTS["execution.item_delay_ms"]
+            and scan_dir_delay_ms(saved_net) == NETWORK_DRIVE_DEFAULTS["execution.scan_dir_delay_ms"]
+            and is_rate_limit_error("HTTP 429 Too Many Requests")
+            and not is_rate_limit_error("No such file or directory"),
+            f"item={item_delay_ms(saved_net)}, scan={scan_dir_delay_ms(saved_net)}",
+        )
+        # 还原关闭网盘模式并清零延迟，不影响后续
+        save_cfg_18({"execution.network_drive_mode": False, "execution.item_delay_ms": 0, "execution.scan_dir_delay_ms": 0})
+
+        # 18.4 外部联动异步排队 + Webhook 回调 + AI 连通测试前置校验
+        webhook_received: list[dict] = []
+        async_out = media / "ext_async_out"
+        async_out.mkdir(parents=True, exist_ok=True)
+        async_submit = submit_ingest_async(
+            path=str(release_dir),
+            id_type="tmdb",
+            work_id=209867,
+            target_dir=str(async_out),
+            transfer_mode="hardlink",
+            scrape=False,
+            external_ref="radarr-async-202",
+            webhook_url="https://radarr.local/webhook",
+            meta_fetcher=lambda **kw: merged_hybrid,
+            image_downloader=fake_dl,
+            webhook_sender=lambda url, payload: (webhook_received.append({"url": url, "payload": payload}) or {"sent": True, "status": 200, "error": ""}),
+        )
+        # 等待异步后台线程跑完（硬链接毫秒级完成）
+        for _ in range(50):
+            cur_job = get_integration_job(async_submit["job_id"])
+            if cur_job and cur_job["status"] not in ("queued", "running"):
+                break
+            time.sleep(0.05)
+        cur_job = get_integration_job(async_submit["job_id"])
+        check(
+            "外部联动异步+Webhook：立即返回 queued，后台完成后触发 webhook 回调",
+            async_submit["status"] == "queued"
+            and async_submit.get("async_mode") is True
+            and cur_job is not None
+            and cur_job["status"] == "done"
+            and len(webhook_received) == 1
+            and webhook_received[0]["url"] == "https://radarr.local/webhook"
+            and webhook_received[0]["payload"]["external_ref"] == "radarr-async-202"
+            and webhook_received[0]["payload"]["status"] == "done",
+            f"job={cur_job}, webhooks={webhook_received}",
+        )
+        ai_empty = test_ai_connectivity("", "", "", "")
+        ai_bad_url = test_ai_connectivity("ftp://bad", "gpt-4o", "", "")
+        check(
+            "AI 连通性测试：缺少地址/非法协议直接返回友好中文提示",
+            not ai_empty["ok"] and "接口地址" in ai_empty["message"] and not ai_bad_url["ok"],
+            f"{ai_empty} / {ai_bad_url}",
+        )
+        # 18.5 刮削按字段独立选源 + 弹窗样式防遮罩卡死
+        per_field = merge_metadata(
+            fake_tmdb,
+            fake_bgm,
+            field_sources={
+                "title": "tmdb",
+                "overview": "bangumi",
+                "episodes": "bangumi_first",
+                "rating": "bangumi",
+                "tags": "merge",
+                "credits": "tmdb",
+                "poster": "bangumi",
+                "season_poster": "tmdb",
+            },
+        )
+        check(
+            "刮削逐项选源：标题/制作人员/季图取 TMDB，简介/单集/评分/主海报取 Bangumi，标签合并",
+            per_field["name"] == "葬送的芙莉莲"
+            and per_field["overview"] == "打倒魔王之后的奇幻冒险物语。"
+            and per_field["rating"] == 8.6
+            and per_field["studios"] == ["Madhouse"]
+            and per_field["poster_url"] == "https://bgm.example/cover.jpg"
+            and per_field["seasons"][0]["poster_url"] == "https://img.example/s1.jpg"
+            and "奇幻" in per_field["tags"]
+            and "动画" in per_field["genres"],
+            str({k: per_field.get(k) for k in ("name", "rating", "studios", "poster_url")}),
+        )
+        if frontend_src.is_dir():
+            css_text = (frontend_src / "styles.css").read_text(encoding="utf-8")
+            check(
+                "弹窗遮罩防卡死：.ant-modal-wrap 不加 display: flex !important（避免覆盖 display: none）",
+                "display: flex !important" not in css_text,
+                "styles.css",
+            )
+
+        # 18.6 长篇集号位数自动对齐（如游戏王 GX 1-180 集自动切 E001-E180，普通番仍用 E01-E12）
+        pad_src = root / "pad_src"
+        pad_out = root / "pad_out"
+        (pad_src / "游戏王GX").mkdir(parents=True, exist_ok=True)
+        (pad_src / "普通番").mkdir(parents=True, exist_ok=True)
+        (pad_src / "海贼王").mkdir(parents=True, exist_ok=True)
+        pad_out.mkdir(parents=True, exist_ok=True)
+        for name in (
+            "游戏王GX/游戏王GX - 001.mp4",
+            "游戏王GX/游戏王GX - 001.sc.ass",
+            "游戏王GX/游戏王GX - 099.mp4",
+            "游戏王GX/游戏王GX - 100.mp4",
+            "游戏王GX/游戏王GX - 180.mp4",
+            "普通番/[Sub] 普通番 - 01.mkv",
+            "普通番/[Sub] 普通番 - 12.mkv",
+            "海贼王/海贼王 - E0001.mkv",
+            "海贼王/海贼王 - E1050.mkv",
+        ):
+            (pad_src / name).write_bytes(b"")
+        pad_group = [{"id": "g-pad", "name": "pad", "source": str(pad_src), "target": str(pad_out)}]
+        pad_settings = {**load_settings(), "naming.subtitle_mode": "follow"}
+        pad_scan = scan_groups(pad_group, root, pad_settings, rules)
+        apply_identification(pad_scan, [], pad_settings)
+        pad_preset = {
+            "id": "p-pad",
+            "name": "pad",
+            "templates": {
+                "episode": {"pattern": "{series} - S{season:02}E{episode:02}", "output_mode": "filename"},
+                "special": {"pattern": "{series} - {special_type}{special_no}", "output_mode": "filename"},
+                "movie": {"pattern": "{series}", "output_mode": "filename"},
+            },
+        }
+        pad_prev = build_preview(pad_scan, pad_preset, {**pad_settings, "naming.auto_episode_padding": True})
+        pad_names = {Path(r["original_path"]).name: r["new_name"] for r in pad_prev["rows"]}
+        check(
+            "集号自动对齐：180 集长篇自动切换 E001–E180 且字幕同步，12 集普通番仍保持 E01–E12，1050 集自动切四位 E0001",
+            pad_names.get("游戏王GX - 001.mp4") == "游戏王GX - S01E001.mp4"
+            and pad_names.get("游戏王GX - 001.sc.ass") == "游戏王GX - S01E001.sc.ass"
+            and pad_names.get("游戏王GX - 099.mp4") == "游戏王GX - S01E099.mp4"
+            and pad_names.get("游戏王GX - 100.mp4") == "游戏王GX - S01E100.mp4"
+            and pad_names.get("游戏王GX - 180.mp4") == "游戏王GX - S01E180.mp4"
+            and pad_names.get("[Sub] 普通番 - 01.mkv") == "普通番 - S01E01.mkv"
+            and pad_names.get("[Sub] 普通番 - 12.mkv") == "普通番 - S01E12.mkv"
+            and pad_names.get("海贼王 - E0001.mkv") == "海贼王 - S01E0001.mkv"
+            and pad_names.get("海贼王 - E1050.mkv") == "海贼王 - S01E1050.mkv",
+            str(pad_names),
+        )
+        ep1_id = next(f["id"] for f in pad_scan["files"] if f["filename"] == "游戏王GX - 001.mp4")
+        partial_prev = build_preview(
+            pad_scan,
+            pad_preset,
+            {**pad_settings, "naming.auto_episode_padding": True},
+            file_ids=[ep1_id],
+        )
+        check(
+            "集号自动对齐：只勾选部分集数预览/执行时仍按整季最大集号补零（E001）",
+            partial_prev["rows"][0]["new_name"] == "游戏王GX - S01E001.mp4",
+            str(partial_prev["rows"][0]["new_name"]),
+        )
+        off_prev = build_preview(
+            pad_scan,
+            pad_preset,
+            {**pad_settings, "naming.auto_episode_padding": False},
+            file_ids=[ep1_id],
+        )
+        bare_prev = build_preview(
+            pad_scan,
+            pad_preset,
+            {**pad_settings, "naming.auto_episode_padding": True},
+            templates_override={"episode": {"pattern": "{series} - 第{episode}集", "output_mode": "filename"}},
+            file_ids=[ep1_id],
+        )
+        check(
+            "集号自动对齐：关闭开关恢复 E01，无补零写法的 {episode} 不强行补零",
+            off_prev["rows"][0]["new_name"] == "游戏王GX - S01E01.mp4"
+            and bare_prev["rows"][0]["new_name"] == "游戏王GX - 第1集.mp4",
+            f"off={off_prev['rows'][0]['new_name']} bare={bare_prev['rows'][0]['new_name']}",
+        )
+
+        # 18.7 多季剧集匹配同 TMDB 时：按线索自动分季（如春物 无印/Zoku/Kan → S1/S2/S3），绝不把不同季合并到一起
+        from app.api.routes_match import _apply_meta, _finalize_pending_base_seasons  # noqa: E402
+        from app.core.matcher import find_group as find_match_group  # noqa: E402
+        from app.core.scan_store import put_scan  # noqa: E402
+
+        ms_src = root / "ms_src"
+        ms_out = root / "ms_out"
+        ms_out.mkdir(parents=True, exist_ok=True)
+        for rel in (
+            "Oregairu/[VCB] Yahari Ore no Seishun Lovecome wa Machigatte Iru./[VCB] Yahari Ore no Seishun Lovecome wa Machigatte Iru. [01].mkv",
+            "Oregairu/[VCB] Yahari Ore no Seishun Lovecome wa Machigatte Iru./[VCB] Yahari Ore no Seishun Lovecome wa Machigatte Iru. [02].mkv",
+            "Oregairu/[VCB] Yahari Ore no Seishun Lovecome wa Machigatte Iru. Zoku/[VCB] Yahari Ore no Seishun Lovecome wa Machigatte Iru. Zoku [01].mkv",
+            "Oregairu/[VCB] Yahari Ore no Seishun Lovecome wa Machigatte Iru. Zoku/[VCB] Yahari Ore no Seishun Lovecome wa Machigatte Iru. Zoku [02].mkv",
+            "Oregairu/[VCB] Yahari Ore no Seishun Lovecome wa Machigatte Iru. Kan/[VCB] Yahari Ore no Seishun Lovecome wa Machigatte Iru. Kan [01].mkv",
+            "Oregairu/[VCB] Yahari Ore no Seishun Lovecome wa Machigatte Iru. Kan/[VCB] Yahari Ore no Seishun Lovecome wa Machigatte Iru. Kan [02].mkv",
+        ):
+            target_file = ms_src / rel
+            target_file.parent.mkdir(parents=True, exist_ok=True)
+            target_file.write_bytes(b"")
+        ms_group = [{"id": "g-ms", "name": "ms", "source": str(ms_src), "target": str(ms_out)}]
+        ms_settings = load_settings()
+        ms_scan = scan_groups(ms_group, root, ms_settings, rules)
+        apply_identification(ms_scan, [], ms_settings)
+        put_scan(ms_scan)
+        ms_meta = {
+            "tmdb_id": 46894,
+            "media_type": "tv",
+            "name": "我的青春恋爱物语果然有问题",
+            "original_name": "やはり俺の青春ラブコメはまちがっている。",
+            "name_source": "zh-CN",
+            "year": 2013,
+            "seasons": [
+                {"season_number": 1, "name": "第 1 季", "episode_count": 13},
+                {"season_number": 2, "name": "续", "episode_count": 13},
+                {"season_number": 3, "name": "完", "episode_count": 12},
+            ],
+            "episodes": {
+                "1:1": {"name": "S1第一集", "air_date": "2013-04-05"},
+                "2:1": {"name": "S2第一集", "air_date": "2015-04-03"},
+                "3:1": {"name": "S3第一集", "air_date": "2020-07-10"},
+            },
+        }
+        for mg in build_matcher_groups(ms_scan["files"]):
+            mrows = find_match_group(ms_scan["files"], mg["group_id"])
+            _apply_meta(ms_scan, mg, mrows, 46894, "tv", persist=False, prefetched_meta=ms_meta)
+        _finalize_pending_base_seasons(ms_scan)
+        ms_merged = merge_same_work(ms_scan)
+        ms_after_groups = build_matcher_groups(ms_scan["files"])
+        ms_choices = {
+            g["title"]: (ms_scan.get("season_state") or {}).get(g["group_id"], {}).get("choice")
+            for g in ms_after_groups
+        }
+        ms_prev = build_preview(ms_scan, pad_preset, ms_settings)
+        ms_season_dirs = sorted(
+            {Path(r["new_path"]).parent.name for r in ms_prev["rows"] if r["kind"] == "episode"}
+        )
+        check(
+            "多季剧集保护：春物三季匹配同 TMDB 时自动定为第 1/2/3 季且不被合并，预览分入 Season 01/02/03 零冲突",
+            ms_merged == []
+            and len(ms_after_groups) == 3
+            and set(ms_choices.values()) == {1, 2, 3}
+            and ms_season_dirs == ["Season 01", "Season 02", "Season 03"]
+            and ms_prev["summary"]["error"] == 0
+            and len(ms_prev["duplicates"]) == 0,
+            f"merged={ms_merged} choices={ms_choices} dirs={ms_season_dirs} summary={ms_prev['summary']}",
+        )
+        # 多季剧集：季号未确认（pending）时同样不合并；同为第 2 季的两组才允许合并
+        pending_multi = {
+            "scan_id": "pending-multi-check",
+            "files": [
+                _merge_row("pm1", "w-p1", "多季组A", 1),
+                _merge_row("pm2", "w-p2", "多季组B", 1),
+            ],
+            "queue": {"entries": []},
+            "season_state": {
+                "w-p1": {
+                    "tmdb_id": "9999",
+                    "seasons": [
+                        {"season_number": 1, "name": "S1", "episode_count": 12},
+                        {"season_number": 2, "name": "S2", "episode_count": 12},
+                    ],
+                    "choice": None,
+                    "mode": "pending",
+                },
+                "w-p2": {
+                    "tmdb_id": "9999",
+                    "seasons": [
+                        {"season_number": 1, "name": "S1", "episode_count": 12},
+                        {"season_number": 2, "name": "S2", "episode_count": 12},
+                    ],
+                    "choice": None,
+                    "mode": "pending",
+                },
+            },
+        }
+        pending_merged = merge_same_work(pending_multi)
+        pending_multi["season_state"]["w-p1"]["choice"] = 2
+        pending_multi["season_state"]["w-p1"]["mode"] = "manual"
+        pending_multi["season_state"]["w-p2"]["choice"] = 2
+        pending_multi["season_state"]["w-p2"]["mode"] = "manual"
+        same_s2_merged = merge_same_work(pending_multi)
+        check(
+            "多季剧集保护：季号待确认时不误合并；确认同为第 2 季后可正常合并",
+            pending_merged == []
+            and len(same_s2_merged) == 1
+            and same_s2_merged[0]["count"] == 2,
+            f"pending={pending_merged} same_s2={same_s2_merged}",
+        )
+
         passed = sum(1 for _, ok, _ in CHECKS if ok)
         total = len(CHECKS)
         print(f"\n结果：{passed}/{total} 通过")

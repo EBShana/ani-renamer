@@ -388,6 +388,7 @@ def parse_file(
         "audio": tech.get("audio", ""),
         "bit_depth": tech.get("bit_depth", ""),
         "version": version if version is not None else "",
+        "edition": tech.get("edition", ""),
         "special_type": special_type or "",
         "special_no": special_no if special_no is not None else "",
         "special_no_raw": special_no_raw if special_no_raw is not None else "",

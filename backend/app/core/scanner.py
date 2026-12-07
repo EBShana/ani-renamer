@@ -12,6 +12,7 @@ from .lexicon import OVA_DIR_NAMES, is_named_dir_match
 from .parser import parse_asset, parse_file, renumber_specials
 from .pattern import annotate_pattern, prepare_patterns
 from .rules import Rule
+from .throttle import scan_dir_delay_ms, sleep_jitter_ms
 
 IGNORED_DIRS = {
     ".git", ".svn", "__MACOSX", "@eaDir", "$RECYCLE.BIN", "System Volume Information",
@@ -82,20 +83,25 @@ class _Context:
         # 网盘模式：一次扫描内复用目录列表，并用列表里已有的文件名判断标记文件，
         # 避免每个目录再多做两次 stat、特典目录再列一遍。
         self.low_io = bool(settings.get("execution.network_drive_mode"))
+        self.scan_delay_ms = scan_dir_delay_ms(settings)
+        self._dir_listed = 0
         self.dir_cache: dict[str, list[os.DirEntry]] = {}
 
     def entries(self, directory: Path) -> list[os.DirEntry] | None:
-        """返回排好序的目录项；网盘模式下同目录只列一次。"""
+        """返回排好序的目录项；网盘模式下同目录只列一次，并按目录间隔温和限速。"""
         key = str(directory)
         if self.low_io:
             cached = self.dir_cache.get(key)
             if cached is not None:
                 return cached
+        if self.scan_delay_ms > 0 and self._dir_listed > 0:
+            sleep_jitter_ms(self.scan_delay_ms)
         try:
             with os.scandir(directory) as iterator:
                 items = sorted(iterator, key=lambda entry: entry.name.lower())
         except OSError:
             return None
+        self._dir_listed += 1
         if self.low_io:
             self.dir_cache[key] = items
         return items

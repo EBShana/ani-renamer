@@ -233,6 +233,7 @@ export default function DirectoryGroupsCard({
       <Modal
         title={editing ? "编辑目录组" : "添加目录组"}
         open={groupOpen}
+        destroyOnClose
         onCancel={() => setGroupOpen(false)}
         onOk={() => void saveGroup()}
         okText="保存"
@@ -292,6 +293,7 @@ export default function DirectoryGroupsCard({
       <Modal
         title={browseTarget === "target" ? "选择目标文件夹" : "选择源文件夹"}
         open={browseOpen}
+        destroyOnClose
         onCancel={() => setBrowseOpen(false)}
         footer={
           <Space>

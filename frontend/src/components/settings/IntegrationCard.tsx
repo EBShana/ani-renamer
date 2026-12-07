@@ -117,7 +117,9 @@ export default function IntegrationCard() {
     "work_id": 209867,
     "media_type": "tv",
     "transfer_mode": "hardlink",
-    "scrape": true
+    "scrape": true,
+    "async_mode": false,
+    "webhook_url": ""
   }'`;
 
   const columns: ColumnsType<IntegrationJob> = [
@@ -291,6 +293,7 @@ export default function IntegrationCard() {
                     <code>bangumi_id</code>；可选 <code>media_type</code>（<code>tv</code>/<code>movie</code>）、
                     <code>season</code>（强制指定季号）、<code>transfer_mode</code>（<code>hardlink</code>/
                     <code>move</code>）、<code>scrape</code>（<code>true</code>/<code>false</code>）、
+                    <code>async_mode</code>（大合集后台异步排队）、<code>webhook_url</code>（完成后自动 POST 回调通知）、
                     <code>target_dir</code>、<code>dry_run</code>。
                   </Text>
                   <pre

@@ -17,6 +17,13 @@ _AUDIO_RE = re.compile(r"(?i)(truehd|dts-?hd|flac|eac3|ac3|aac|opus|alac|mp3)")
 _BITDEPTH_RE = re.compile(r"(?i)(ma10p|10-?bit|12-?bit|8-?bit)")
 _HDR_RE = re.compile(r"(?i)(hdr10\+|hdr10|hdr|sdr|dolby.?vision|dovi)")
 _SUB_RE = re.compile(r"(?i)\b(chs|cht|gb|big5|jpn|eng|jpsc|jptc|sc|tc)\b")
+_KNOWN_EDITION_RE = re.compile(
+    r"(?i)[\(\[（【]\s*(on\s*air|video|tv\s*ver\.?|bd\s*ver\.?|director'?s?\s*cut|extended(?:\s*cut)?"
+    r"|uncensored|theatrical|imax|final\s*cut|4k\s*remastered|remastered)\s*[\)\]）】]"
+)
+_CUSTOM_VER_RE = re.compile(
+    r"(?i)[\(\[（【]\s*([A-Za-z0-9\u4e00-\u9fff][A-Za-z0-9\u4e00-\u9fff\s._-]{1,36}?)(?:\s*|\.)ver\.?\s*[\)\]）】]"
+)
 
 # 用于判断方括号内容是否“整段都是技术标签”
 # 合集区间（01-13 / 41-50）、连载状态（Fin / Complete / 完结 / 全集）也算标签，
@@ -77,6 +84,36 @@ def _normalize_bit_depth(raw: str) -> str:
     return f"{digits}bit" if digits else ""
 
 
+def extract_edition(name: str) -> str:
+    """提取版本/剪辑版标记（如 On Air / Video / Director's Cut / Toho Champion Festival Ver）。"""
+    text = str(name or "")
+    # 优先匹配自定义带 .Ver 结尾的非技术标签（如 [Toho Champion Festival.Ver]）
+    for match in _CUSTOM_VER_RE.finditer(text):
+        inner = match.group(1).strip(" ._")
+        if not inner or is_tag_content(inner):
+            continue
+        return f"{re.sub(r'[._]+', ' ', inner).strip()} Ver"
+    if match := _KNOWN_EDITION_RE.search(text):
+        raw = re.sub(r"\s+", " ", match.group(1)).strip(" .")
+        lowered = raw.lower()
+        canonical = {
+            "on air": "On Air",
+            "video": "Video",
+            "tv ver": "TV Ver",
+            "bd ver": "BD Ver",
+            "uncensored": "Uncensored",
+            "theatrical": "Theatrical",
+            "imax": "IMAX",
+            "final cut": "Final Cut",
+            "extended": "Extended",
+            "extended cut": "Extended Cut",
+            "remastered": "Remastered",
+            "4k remastered": "4K Remastered",
+        }
+        return canonical.get(lowered, raw)
+    return ""
+
+
 def extract_tech(name: str) -> dict[str, str]:
     tech: dict[str, str] = {}
     if m := _RESOLUTION_RE.search(name):
@@ -99,6 +136,9 @@ def extract_tech(name: str) -> dict[str, str]:
         tech["version"] = m.group(1)
     if m := _SUB_RE.search(name):
         tech["sub_lang"] = m.group(1).upper()
+    edition = extract_edition(name)
+    if edition:
+        tech["edition"] = edition
     return tech
 
 

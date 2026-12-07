@@ -29,6 +29,7 @@ def _build_video(
     season_override: int | None = None,
     special_no_override: object | None = None,
     exists_cache: ExistsCache | None = None,
+    episode_width: int = 0,
 ) -> dict:
     original = Path(row["path"])
     fields = dict(row.get("fields") or {})
@@ -50,7 +51,8 @@ def _build_video(
         # 用户在匹配页选定的季号，用于季目录和文件名里的 {season}
         fields["season"] = season_override
     render_row = {**row, "fields": fields}
-    name, errors, warnings = build_filename(render_row, template, settings)
+    min_widths = {"episode": episode_width} if kind == "episode" and episode_width > 0 else None
+    name, errors, warnings = build_filename(render_row, template, settings, min_widths=min_widths)
 
     item: dict[str, Any] = {
         "file_id": row.get("id"),

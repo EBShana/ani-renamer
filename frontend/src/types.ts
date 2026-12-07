@@ -138,6 +138,7 @@ export interface TemplateSpec {
 export interface NamingPresetOptions {
   subtitle_mode: "follow" | "keep";
   auto_append_ext: boolean;
+  auto_episode_padding?: boolean;
   max_filename_bytes: number;
   forbidden_chars: string;
   specials_dir: string;
@@ -174,14 +175,23 @@ export interface WorkflowPresetOptions {
   asset_policy: "move" | "keep";
   batch_size: number;
   batch_delay_seconds: number;
+  item_delay_ms: number;
+  scan_dir_delay_ms: number;
   retry_times: number;
   retry_backoff_seconds: number;
   scraper_enabled: boolean;
-  scraper_metadata_source: "hybrid" | "tmdb" | "bangumi";
   scraper_write_nfo: boolean;
+  scraper_source_title: "tmdb_first" | "bangumi_first" | "tmdb" | "bangumi";
+  scraper_source_overview: "bangumi_first" | "tmdb_first" | "tmdb" | "bangumi";
+  scraper_source_episodes: "bangumi_first" | "tmdb_first" | "tmdb" | "bangumi";
+  scraper_source_rating: "bangumi_first" | "tmdb_first" | "tmdb" | "bangumi";
+  scraper_source_tags: "merge" | "bangumi_first" | "tmdb_first" | "tmdb" | "bangumi";
+  scraper_source_credits: "bangumi_first" | "tmdb_first" | "tmdb" | "bangumi";
   scraper_download_poster: boolean;
-  scraper_download_fanart: boolean;
+  scraper_source_poster: "tmdb_first" | "bangumi_first" | "tmdb" | "bangumi";
   scraper_download_season_poster: boolean;
+  scraper_source_season_poster: "tmdb_first" | "bangumi_first" | "tmdb" | "bangumi";
+  scraper_download_fanart: boolean;
   scraper_download_episode_thumb: boolean;
   scraper_overwrite_existing: boolean;
 }
@@ -275,6 +285,7 @@ export interface DuplicateFile {
   group_id: string;
   version: string;
   resolution: string;
+  edition?: string;
   excluded: boolean;
   reason: string;
   status?: string;

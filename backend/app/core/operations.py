@@ -44,6 +44,7 @@ from .executor import (
 )
 from .lexicon import special_dir_name_set
 from .scraper import scrape_operation
+from .throttle import is_rate_limit_error, item_delay_ms as configured_item_delay_ms, sleep_jitter_ms
 
 BATCH_SIZE = 100
 ACTIVE_STATUSES = ("queued", "running", "paused")
@@ -568,7 +569,9 @@ class OperationManager:
         processed = operation_item_counts(operation_id)["processed"]
         batch_index = int((operation or {}).get("batch_index") or 0)
         batch_size, batch_delay, retry_times, retry_backoff = _batch_settings()
-        low_io = bool(load_settings().get("execution.network_drive_mode"))
+        settings_now = load_settings()
+        low_io = bool(settings_now.get("execution.network_drive_mode"))
+        per_item_delay = configured_item_delay_ms(settings_now)
         # 整个任务共用一个目录名单缓存，避免每个文件都重新列一遍目标目录；
         # 网盘模式下这个缓存还会跳过重复的 mkdir。
         index = DirIndex(low_io=low_io)
@@ -625,6 +628,8 @@ class OperationManager:
                         refresh_summary(operation_id)
                         _release_run(operation_id, "paused")
                         return
+                    if per_item_delay > 0:
+                        sleep_jitter_ms(per_item_delay)
                 # 批与批之间等待：网盘场景可减少同时进行的请求量
                 if batch_delay > 0 and pending_operation_items(operation_id, limit=1):
                     time.sleep(batch_delay)
@@ -664,12 +669,19 @@ def _execute_with_retry(
     attempt = 0
     while (
         status == "failed"
-        and (text.startswith("移动失败") or (text.startswith("硬链接失败") and "不在同一文件系统" not in text))
+        and (
+            text.startswith("移动失败")
+            or (text.startswith("硬链接失败") and "不在同一文件系统" not in text)
+            or is_rate_limit_error(text)
+        )
         and attempt < retry_times
     ):
         attempt += 1
-        if retry_backoff > 0:
-            time.sleep(retry_backoff * attempt)
+        base_wait = max(retry_backoff, 5 if is_rate_limit_error(text) else 0)
+        if base_wait > 0:
+            # 命中限流时按指数退避加长冷却时间，避免硬顶风控
+            wait_sec = base_wait * (2 ** (attempt - 1)) if is_rate_limit_error(text) else base_wait * attempt
+            time.sleep(min(wait_sec, 120))
         status, target, text = execute_item(item, group_map, media_root, policy, index, transfer_mode)
     return status, target, text
 

@@ -32,6 +32,7 @@ from ..core.preflight import check_execution
 from ..core.rescan import light_recheck
 from ..core.scan_store import get_scan, save_scan
 from ..core.scraper import cleanup_scraped_files, scrape_operation
+from ..core.throttle import item_delay_ms as configured_item_delay_ms
 from ..store import (
     active_operation,
     claim_run,
@@ -830,8 +831,9 @@ def undo(operation_id: str, payload: UndoRequest | None = None) -> dict:
         groups,
         get_media_root(),
         keep_empty_dirs,
-        low_io=bool(load_settings().get("execution.network_drive_mode")),
+        low_io=bool(settings.get("execution.network_drive_mode")),
         transfer_mode=transfer_mode,
+        item_delay_ms=configured_item_delay_ms(settings),
     )
     counts = _counts(results)
 

@@ -416,14 +416,6 @@ body {
   white-space: nowrap;
 }
 
-/* 模板页大屏左右并排（左编辑、右实时预览吸顶） */
-@media (min-width: 1200px) {
-  .ani-sticky-preview {
-    position: sticky;
-    top: 68px;
-  }
-}
-
 .mono {
   font-family: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
   font-size: 12.5px;
@@ -541,8 +533,10 @@ body {
  * 2. 用 flex 居中，窗口变小时仍保持正中；
  * 3. 内容过长时限制在视口内，由弹窗正文自己滚动，头和底部按钮始终可见。
  */
+/* 注意：不能给 display: flex 加 !important，否则会覆盖 Ant Design 关闭弹窗时的内联 display: none，
+ * 导致关闭子弹窗后透明遮罩仍停在最上层挡住全部点击。 */
 body .ant-modal-root .ant-modal-wrap {
-  display: flex !important;
+  display: flex;
   align-items: center !important;
   justify-content: center !important;
   padding: 16px;

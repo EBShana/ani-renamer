@@ -9,7 +9,7 @@ interface Props {
   scanId?: string;
   duplicates: DuplicateGroup[];
   onDecisionSaved: () => void;
-  onAddTemplateVariable: (group: DuplicateGroup, key: "resolution" | "group") => void;
+  onAddTemplateVariable: (group: DuplicateGroup, key: "resolution" | "group" | "edition") => void;
 }
 
 /** 预览里的重复集处理卡片，独立管理各组勾选状态。 */
@@ -119,12 +119,21 @@ export default function DuplicatesCard({
                     showIcon
                     message={
                       group.kind === "multi_version"
-                        ? "这可能是同一集的不同版本（例如画质不同），建议在正片模板里加入 {resolution} 或 {group}，让它们生成不同的名字。"
+                        ? "这可能是同一集的不同版本（例如剪辑版或画质不同），建议在正片模板里加入 {edition}、{resolution} 或 {group}，让它们生成不同的名字。"
                         : "这些文件可能来自不同来源或不同发布组，建议在正片模板里加入 {group} 或 {resolution} 来区分。"
                     }
                     description="点下面的按钮会把变量加到正片模板末尾（只改当前草稿，不会自动保存）并立即重新生成预览。如果预览还提示「重复集」，再点这组里的「全部保留（我自己在模板里区分）」让它放行。"
                     action={
                       <Space direction="vertical">
+                        {group.files.some((item) => item.edition) && (
+                          <Button
+                            size="small"
+                            type="primary"
+                            onClick={() => onAddTemplateVariable(group, "edition")}
+                          >
+                            加入 {"{edition}"}
+                          </Button>
+                        )}
                         <Button
                           size="small"
                           onClick={() => onAddTemplateVariable(group, "resolution")}
@@ -155,6 +164,11 @@ export default function DuplicatesCard({
                       {file.rel_path}
                     </span>
                     {file.version && <Tag style={{ marginLeft: 8 }}>v{file.version}</Tag>}
+                    {file.edition && (
+                      <Tag color="geekblue" style={{ marginLeft: 8 }}>
+                        {file.edition}
+                      </Tag>
+                    )}
                     {file.resolution && <Tag style={{ marginLeft: 8 }}>{file.resolution}</Tag>}
                     {file.excluded && (
                       <Tag color="default" style={{ marginLeft: 8 }}>

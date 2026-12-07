@@ -19,10 +19,10 @@ from ..core.metadata import (
     search_bangumi,
     search_tmdb,
 )
-from ..core.matcher import auto_pick, build_groups, build_updates, find_group
+from ..core.matcher import auto_pick, build_groups, build_updates, find_group, normalize_title
 from ..core.merge import merge_same_work, undo_merge
 from ..core.queue import refresh_queue
-from ..core.season_plan import build_season_plan
+from ..core.season_plan import build_season_plan, group_clue
 from ..core.scan_store import apply_field_updates, get_scan, save_scan
 from ..store import create_alias, list_aliases, record_decision, update_alias
 
@@ -69,8 +69,43 @@ def _official_seasons(meta: dict) -> list[dict]:
     return sorted(seasons, key=lambda item: item["season_number"])
 
 
-def _record_season_state(scan: dict, group_id: str, meta: dict) -> None:
-    """匹配成功后记下季列表：单季直接定为该季；多季留待用户确认，换作品则作废旧选择。"""
+def _infer_season_from_clue(rows: list[dict], official: list[dict]) -> int | None:
+    """根据目录/文件名里的明确季号或续作标记（如 Season 2 / 第二季 / Zoku / Kan）推断对应 TMDB 季号。"""
+    if len(official) < 2:
+        return None
+    clue, conflict = group_clue(rows)
+    if conflict or clue is None:
+        return None
+    numbers = [item["season_number"] for item in official]
+    if clue.get("kind") == "number":
+        season = int(clue.get("season") or 0)
+        return season if season in numbers else None
+    rank = int(clue.get("rank") or 0)
+    if 1 <= rank <= len(numbers):
+        return numbers[rank - 1]
+    return None
+
+
+def _clue_prefetch_season(rows: list[dict]) -> int | None:
+    """在拉取 TMDB 详情前提前看看目录/文件名有没有明确季号线索，尽量一次把对应季拉回来。"""
+    clue, conflict = group_clue(rows)
+    if conflict or clue is None:
+        return None
+    if clue.get("kind") == "number":
+        season = int(clue.get("season") or 0)
+        return season if season >= 1 else None
+    rank = int(clue.get("rank") or 0)
+    return rank if rank >= 1 else None
+
+
+def _record_season_state(
+    scan: dict,
+    group_id: str,
+    meta: dict,
+    *,
+    inferred_season: int | None = None,
+) -> None:
+    """匹配成功后记下季列表：单季自动定季；多季若有明确线索也自动定季，否则留待用户确认。"""
     official = _official_seasons(meta)
     state = scan.get("season_state")
     if not isinstance(state, dict):
@@ -91,16 +126,97 @@ def _record_season_state(scan: dict, group_id: str, meta: dict) -> None:
         return
     same_work = str(old.get("tmdb_id") or "") == tmdb_id
     old_choice = old.get("choice")
-    valid = isinstance(old_choice, int) and any(
+    old_manual = str(old.get("mode") or "") == "manual"
+    valid_old = isinstance(old_choice, int) and any(
         item["season_number"] == old_choice for item in official
     )
-    choice = old_choice if same_work and valid else None
+    if same_work and old_manual and valid_old:
+        state[group_id] = {
+            "tmdb_id": tmdb_id,
+            "seasons": official,
+            "choice": old_choice,
+            "mode": "manual",
+        }
+        return
+    valid_inferred = isinstance(inferred_season, int) and any(
+        item["season_number"] == inferred_season for item in official
+    )
+    if valid_inferred:
+        state[group_id] = {
+            "tmdb_id": tmdb_id,
+            "seasons": official,
+            "choice": inferred_season,
+            "mode": "auto",
+        }
+        return
+    choice = old_choice if same_work and valid_old else None
     state[group_id] = {
         "tmdb_id": tmdb_id,
         "seasons": official,
         "choice": choice,
-        "mode": "manual" if choice is not None else "pending",
+        "mode": (str(old.get("mode") or "manual") if choice is not None else "pending"),
     }
+
+
+def _finalize_pending_base_seasons(scan: dict) -> None:
+    """多季剧集若其余续作组均已确定为第 2 季及以上，且仅剩 1 个无后缀基础标题组，自动归入第 1 季。"""
+    groups = build_groups(scan.get("files") or [])
+    state = scan.get("season_state")
+    if not isinstance(state, dict):
+        return
+    buckets: dict[str, list[dict]] = {}
+    for group in groups:
+        match = group.get("match") or {}
+        tmdb_id = str(match.get("tmdb_id") or "").strip()
+        if tmdb_id and str(match.get("media_type") or "") == "tv":
+            buckets.setdefault(tmdb_id, []).append(group)
+
+    for tmdb_id, members in buckets.items():
+        if len(members) < 2:
+            continue
+        official: list[dict] = []
+        for member in members:
+            info = state.get(member["group_id"])
+            if isinstance(info, dict) and str(info.get("tmdb_id") or "") == tmdb_id and info.get("seasons"):
+                official = [s for s in info["seasons"] if isinstance(s, dict)]
+                break
+        if len(official) < 2:
+            continue
+        numbers = [int(item["season_number"]) for item in official if item.get("season_number") is not None]
+        if 1 not in numbers:
+            continue
+
+        pending: list[dict] = []
+        assigned_seasons: list[int] = []
+        assigned_titles: list[str] = []
+        for member in members:
+            info = state.get(member["group_id"])
+            if not isinstance(info, dict) or str(info.get("tmdb_id") or "") != tmdb_id:
+                pending.append(member)
+                continue
+            choice = info.get("choice")
+            if isinstance(choice, int):
+                assigned_seasons.append(choice)
+                assigned_titles.append(normalize_title(str(member.get("title") or "")))
+            else:
+                pending.append(member)
+
+        if len(pending) != 1 or 1 in assigned_seasons or not assigned_seasons:
+            continue
+        if not all(season >= 2 for season in assigned_seasons):
+            continue
+        sole = pending[0]
+        sole_norm = normalize_title(str(sole.get("title") or ""))
+        all_seasons_covered = len(assigned_seasons) + 1 == len(numbers)
+        is_base_title = bool(sole_norm) and any(
+            other.startswith(sole_norm) and len(other) > len(sole_norm) for other in assigned_titles
+        )
+        if not (all_seasons_covered or is_base_title):
+            continue
+        info = state.get(sole["group_id"])
+        if isinstance(info, dict):
+            info["choice"] = 1
+            info["mode"] = "auto"
 
 
 def _season_recommendation(official: list[dict], group: dict) -> int | None:
@@ -325,31 +441,70 @@ def _apply_meta(
     persist: bool = True,
     prefetched_meta: dict | None = None,
 ) -> tuple[dict, int, list[str]]:
+    settings = _settings_for(scan)
+    api_key = str(settings.get("providers.tmdb_api_key") or "")
+    language = str(settings.get("providers.tmdb_lang") or "zh-CN")
     if prefetched_meta is not None:
         meta = prefetched_meta
     else:
-        settings = _settings_for(scan)
-        api_key = str(settings.get("providers.tmdb_api_key") or "")
-        language = str(settings.get("providers.tmdb_lang") or "zh-CN")
         if media_type == "movie":
             meta = fetch_movie(tmdb_id, api_key, language)
         else:
             seasons = [int(item) for item in group.get("seasons") or []]
+            clue_season = _clue_prefetch_season(rows)
+            if clue_season is not None and clue_season not in seasons:
+                seasons.append(clue_season)
             if group.get("special_count"):
                 seasons.append(0)
             if not seasons:
                 seasons = [1]
-            meta = fetch_tv(tmdb_id, api_key, language, seasons)
+            meta = fetch_tv(tmdb_id, api_key, language, sorted(set(seasons)))
         # 作品名语言回退：简体 → 繁体 → 日文原名 → 英文（顺序来自设置）。
         # 名字一律取 TMDB 返回值，AI 不参与生成。
         meta = resolve_display_name(meta, api_key, name_language_order(settings), language)
 
-    updates, missing = build_updates(rows, meta)
+    official = _official_seasons(meta)
+    state = scan.get("season_state") if isinstance(scan.get("season_state"), dict) else {}
+    old = state.get(group["group_id"]) if isinstance(state.get(group["group_id"]), dict) else {}
+    same_work = str(old.get("tmdb_id") or "") == str(meta.get("tmdb_id") or "")
+    old_manual = str(old.get("mode") or "") == "manual"
+    old_choice = old.get("choice")
+    valid_old_manual = (
+        same_work
+        and old_manual
+        and isinstance(old_choice, int)
+        and any(item["season_number"] == old_choice for item in official)
+    )
+    inferred_season: int | None = None
+    season_override: int | None = None
+    if media_type != "movie":
+        if valid_old_manual:
+            season_override = int(old_choice)
+        elif len(official) == 1:
+            season_override = official[0]["season_number"]
+        else:
+            inferred_season = _infer_season_from_clue(rows, official)
+            if inferred_season is not None:
+                season_override = inferred_season
+
+    if season_override is not None and media_type != "movie":
+        episodes_map = meta.get("episodes") if isinstance(meta.get("episodes"), dict) else {}
+        has_season_eps = any(str(key).startswith(f"{season_override}:") for key in episodes_map)
+        if not has_season_eps and api_key:
+            try:
+                extra = fetch_tv(tmdb_id, api_key, language, [season_override])
+                merged_eps = dict(episodes_map)
+                merged_eps.update(extra.get("episodes") or {})
+                meta = {**meta, "episodes": merged_eps}
+            except MetadataError:
+                pass
+
+    updates, missing = build_updates(rows, meta, season_override=season_override)
     updated = apply_field_updates(scan["scan_id"], updates, persist=False)
     # 作品锚点：把「名称写法 → TMDB 编号」记下来，下次扫描不必重新搜索
     _remember_anchor(rows, group, meta)
-    # 季号规则：单季自动定季，多季等用户确认，换 TMDB 作品时作废旧选择
-    _record_season_state(scan, group["group_id"], meta)
+    # 季号规则：单季自动定季，多季有线索自动定季、无线索等用户确认，换 TMDB 作品时作废旧选择
+    _record_season_state(scan, group["group_id"], meta, inferred_season=inferred_season)
     if persist:
         save_scan(scan)
     return meta, updated, missing
@@ -420,7 +575,8 @@ def match_apply(payload: ApplyRequest) -> dict:
     except MetadataError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    # 匹配成同一部 TMDB 作品后立即合并
+    # 若同作品其余续作均已定季且只剩基础第 1 季组，自动归入第 1 季；再做同季合并（不同季保持独立）
+    _finalize_pending_base_seasons(scan)
     merged = merge_same_work(scan)
     # 匹配后清单里的作品名 / 年份要跟着更新，扫描页按作品分组才不会显示旧名字
     refresh_queue(scan)
@@ -470,6 +626,9 @@ def match_apply_batch(payload: BatchApplyRequest) -> dict:
             if payload.media_type != "movie":
                 for item in group.get("seasons") or []:
                     union_seasons.add(int(item))
+                clue_season = _clue_prefetch_season(rows)
+                if clue_season is not None:
+                    union_seasons.add(clue_season)
                 if group.get("special_count"):
                     union_seasons.add(0)
         except Exception as exc:
@@ -547,6 +706,7 @@ def match_apply_batch(payload: BatchApplyRequest) -> dict:
                 }
             )
 
+    _finalize_pending_base_seasons(scan)
     merged = merge_same_work(scan)
     refresh_queue(scan)
     save_scan(scan)
@@ -901,6 +1061,7 @@ def match_auto(payload: AutoRequest) -> dict:
 
         results.append(entry)
 
+    _finalize_pending_base_seasons(scan)
     merged = merge_same_work(scan)
     refresh_queue(scan)
     save_scan(scan)

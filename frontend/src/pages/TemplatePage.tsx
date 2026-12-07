@@ -6,7 +6,6 @@ import {
   Checkbox,
   Col,
   Collapse,
-  Divider,
   Empty,
   Input,
   Modal,
@@ -419,6 +418,7 @@ export default function TemplatePage({
   const NAMING_OPTION_SETTINGS: [keyof NamingPreset["options"], string][] = [
     ["subtitle_mode", "naming.subtitle_mode"],
     ["auto_append_ext", "naming.auto_append_ext"],
+    ["auto_episode_padding", "naming.auto_episode_padding"],
     ["max_filename_bytes", "naming.max_filename_bytes"],
     ["forbidden_chars", "naming.forbidden_chars"],
     ["specials_dir", "naming.specials_dir"],
@@ -702,7 +702,7 @@ export default function TemplatePage({
     [reloadQueue],
   );
 
-  const addTemplateVariable = (group: DuplicateGroup, key: "resolution" | "group") => {
+  const addTemplateVariable = (group: DuplicateGroup, key: "resolution" | "group" | "edition") => {
     if (!draft) return;
     const token = `{${key}}`;
     const pattern = draft.templates.episode.pattern;
@@ -994,6 +994,16 @@ export default function TemplatePage({
     [scan],
   );
 
+  const previewEntryIdSet = useMemo(
+    () => new Set(previewEntries.map((entry) => entry.entry_id)),
+    [previewEntries],
+  );
+  const activeChecked = useMemo(
+    () => checkedEntries.filter((id) => previewEntryIdSet.has(id)),
+    [checkedEntries, previewEntryIdSet],
+  );
+  const activeCheckedSet = useMemo(() => new Set(activeChecked), [activeChecked]);
+
   // 目录树：根节点就是扫描时设定的目标文件夹，多组并排；文件按目标路径挂到文件夹下
   const previewTree = useMemo(() => {
     interface FolderNode {
@@ -1014,7 +1024,9 @@ export default function TemplatePage({
       .map((group) => normalize(group.target || ""))
       .filter(Boolean);
 
-    for (const row of preview?.rows ?? []) {
+    const rows = preview?.rows ?? [];
+    for (let rowIndex = 0; rowIndex < rows.length; rowIndex += 1) {
+      const row = rows[rowIndex];
       const target = normalize(row.new_path || "");
       if (!target) continue;
       const owner = targets.find(
@@ -1039,14 +1051,18 @@ export default function TemplatePage({
         cursor = child;
       }
       const fileName = parts[parts.length - 1] || row.new_name || "（未命名）";
+      const rowUid = row.file_id || row.entry_id || String(rowIndex);
       cursor.files.push({
-        key: `${cursor.key}::${row.file_id}::${fileName}`,
+        key: `${cursor.key}::${rowUid}::${fileName}::${rowIndex}`,
         name: fileName,
         row,
       });
     }
 
     const folderKeys: string[] = [];
+    const leafEntries: { key: string; entryId: string }[] = [];
+    const nodeEntryIds = new Map<string, string[]>();
+    const allSelectableIds = new Set<string>();
     const leafTitle = (row: PreviewRow, name: string) => (
       <Space size={6}>
         <FileOutlined />
@@ -1059,30 +1075,45 @@ export default function TemplatePage({
         </Text>
       </Space>
     );
-    const convert = (node: FolderNode): { data: DataNode; count: number } => {
+    const convert = (node: FolderNode): { data: DataNode; count: number; entryIds: string[] } => {
       folderKeys.push(node.key);
       const folders = [...node.folders.values()].sort((a, b) =>
         a.name.localeCompare(b.name, "zh"),
       );
       const files = [...node.files].sort((a, b) => a.name.localeCompare(b.name, "zh"));
       let totalCount = files.length;
+      const folderEntrySet = new Set<string>();
       const childNodes: DataNode[] = [];
       for (const folder of folders) {
         const sub = convert(folder);
         totalCount += sub.count;
+        for (const id of sub.entryIds) folderEntrySet.add(id);
         childNodes.push(sub.data);
       }
       for (const file of files) {
+        const entryId =
+          file.row.entry_id && previewEntryIdSet.has(file.row.entry_id) ? file.row.entry_id : "";
+        if (entryId) {
+          folderEntrySet.add(entryId);
+          allSelectableIds.add(entryId);
+          leafEntries.push({ key: file.key, entryId });
+          nodeEntryIds.set(file.key, [entryId]);
+        }
         childNodes.push({
           key: file.key,
           isLeaf: true,
+          disableCheckbox: !entryId,
           title: leafTitle(file.row, file.name),
         });
       }
+      const folderEntryIds = [...folderEntrySet];
+      nodeEntryIds.set(node.key, folderEntryIds);
       return {
         count: totalCount,
+        entryIds: folderEntryIds,
         data: {
           key: node.key,
+          disableCheckbox: folderEntryIds.length === 0,
           title: (
             <Space size={6}>
               <FolderOutlined />
@@ -1100,9 +1131,25 @@ export default function TemplatePage({
     return {
       treeData: rootNodes.map((node) => convert(node).data),
       folderKeys,
+      leafEntries,
+      nodeEntryIds,
+      selectableEntryIds: [...allSelectableIds],
       total: preview?.rows?.length ?? 0,
     };
-  }, [preview, scan]);
+  }, [preview, scan, previewEntryIdSet]);
+
+  const treeCheckedKeys = useMemo(
+    () =>
+      previewTree.leafEntries
+        .filter((item) => activeCheckedSet.has(item.entryId))
+        .map((item) => item.key),
+    [previewTree.leafEntries, activeCheckedSet],
+  );
+
+  const treeSelectedEntryCount = useMemo(
+    () => previewTree.selectableEntryIds.filter((id) => activeCheckedSet.has(id)).length,
+    [previewTree.selectableEntryIds, activeCheckedSet],
+  );
 
   useEffect(() => {
     // 新预览默认全部展开；切换视图不会重置用户的展开/收起
@@ -1158,16 +1205,6 @@ export default function TemplatePage({
       ),
     }));
   }, [filteredEntries]);
-
-  const previewEntryIdSet = useMemo(
-    () => new Set(previewEntries.map((entry) => entry.entry_id)),
-    [previewEntries],
-  );
-  const activeChecked = useMemo(
-    () => checkedEntries.filter((id) => previewEntryIdSet.has(id)),
-    [checkedEntries, previewEntryIdSet],
-  );
-  const activeCheckedSet = useMemo(() => new Set(activeChecked), [activeChecked]);
 
   const selectedPreviewEntries = useMemo(
     () => previewEntries.filter((entry) => activeCheckedSet.has(entry.entry_id)),
@@ -1323,8 +1360,9 @@ export default function TemplatePage({
   return (
     <PageSections
       items={[
-        { id: "sec-preset", label: "预设与模板" },
-        { id: "sec-preview", label: "预览" },
+        { id: "sec-preset", label: "命名预设" },
+        { id: "sec-editor", label: "模板编辑" },
+        { id: "sec-preview", label: "实时预览" },
         ...(progress ? [{ id: "sec-progress", label: "执行进度" }] : []),
         { id: "sec-history", label: "执行记录" },
       ]}
@@ -1409,105 +1447,107 @@ export default function TemplatePage({
         </Row>
       </div>
 
-      <Row gutter={[14, 14]} align="top">
-        <Col xs={24} xl={10} xxl={9}>
-          <Space direction="vertical" size={14} style={{ width: "100%" }}>
-            <Card
-              title="模板编辑"
-              extra={
-                <Segmented
-                  size="small"
-                  value={kind}
-                  onChange={(value) => setKind(value as Kind)}
-                  options={KIND_TABS.map((item) => ({ label: item.label, value: item.key }))}
-                />
-              }
+      <Card
+        id="sec-editor"
+        data-section
+        title="模板编辑"
+        extra={
+          <Segmented
+            size="small"
+            value={kind}
+            onChange={(value) => setKind(value as Kind)}
+            options={KIND_TABS.map((item) => ({ label: item.label, value: item.key }))}
+          />
+        }
+      >
+        <Row gutter={[16, 12]} align="top">
+          <Col xs={24} lg={11}>
+            {currentTemplate?.legacy_dir && (
+              <Alert
+                type="info"
+                showIcon
+                style={{ marginBottom: 10 }}
+                message="这个预设还带着旧版的目录写法"
+                description={`旧目录部分：${currentTemplate.legacy_dir}。保存预设后旧目录部分会被丢弃。`}
+              />
+            )}
+            <textarea
+              ref={editorRef}
+              className="template-editor"
+              value={currentTemplate?.pattern ?? ""}
+              onChange={(event) => patchTemplate(kind, { pattern: event.target.value })}
+              spellCheck={false}
+              placeholder="例如 {series} - S{season:02}E{episode:02}"
+            />
+            <div style={{ marginTop: 6 }}>
+              <Text type="secondary" style={{ fontSize: 12 }}>
+                只编辑文件名；目录按规范自动生成。支持 {"{变量}"} 与 {"{变量:02}"} 补零，空值自动折叠。
+              </Text>
+            </div>
+            {validation.errors.length > 0 && (
+              <Alert
+                type="error"
+                showIcon
+                style={{ marginTop: 10 }}
+                message="模板存在问题"
+                description={validation.errors.join("；")}
+              />
+            )}
+            {validation.errors.length === 0 && validation.warnings.length > 0 && (
+              <Alert
+                type="warning"
+                showIcon
+                style={{ marginTop: 10 }}
+                message={validation.warnings.join("；")}
+              />
+            )}
+          </Col>
+          <Col xs={24} lg={13}>
+            <Text
+              type="secondary"
+              style={{ display: "block", fontSize: 12, marginBottom: 8 }}
             >
-              {currentTemplate?.legacy_dir && (
-                <Alert
-                  type="info"
-                  showIcon
-                  style={{ marginBottom: 10 }}
-                  message="这个预设还带着旧版的目录写法"
-                  description={`旧目录部分：${currentTemplate.legacy_dir}。保存预设后旧目录部分会被丢弃。`}
-                />
-              )}
-              <textarea
-                ref={editorRef}
-                className="template-editor"
-                value={currentTemplate?.pattern ?? ""}
-                onChange={(event) => patchTemplate(kind, { pattern: event.target.value })}
-                spellCheck={false}
-                placeholder="例如 {series} - S{season:02}E{episode:02}"
-              />
-              <div style={{ marginTop: 6 }}>
-                <Text type="secondary" style={{ fontSize: 12 }}>
-                  只编辑文件名；目录按规范自动生成。支持 {"{变量}"} 与 {"{变量:02}"} 补零，空值自动折叠。
+              可用变量（点击插入光标位置）
+            </Text>
+            {groupedFields.map((group) => (
+              <div key={group.key} style={{ marginBottom: 8 }}>
+                <Text
+                  type="secondary"
+                  style={{ display: "block", fontSize: 11.5, marginBottom: 4 }}
+                >
+                  {group.label}
                 </Text>
-              </div>
-              {validation.errors.length > 0 && (
-                <Alert
-                  type="error"
-                  showIcon
-                  style={{ marginTop: 10 }}
-                  message="模板存在问题"
-                  description={validation.errors.join("；")}
-                />
-              )}
-              {validation.errors.length === 0 && validation.warnings.length > 0 && (
-                <Alert
-                  type="warning"
-                  showIcon
-                  style={{ marginTop: 10 }}
-                  message={validation.warnings.join("；")}
-                />
-              )}
-
-              <Divider style={{ margin: "14px 0 8px" }}>
-                <Text type="secondary" style={{ fontSize: 12 }}>
-                  可用变量（点击插入光标位置）
-                </Text>
-              </Divider>
-              {groupedFields.map((group) => (
-                <div key={group.key} style={{ marginBottom: 8 }}>
-                  <Text
-                    type="secondary"
-                    style={{ display: "block", fontSize: 11.5, marginBottom: 4 }}
-                  >
-                    {group.label}
-                  </Text>
-                  <div className="variable-panel">
-                    {group.items.map((field) => (
-                      <Tooltip
-                        key={field.key}
-                        title={`${field.description}（示例：${field.example}）`}
+                <div className="variable-panel">
+                  {group.items.map((field) => (
+                    <Tooltip
+                      key={field.key}
+                      title={`${field.description}（示例：${field.example}）`}
+                    >
+                      <button
+                        type="button"
+                        className="variable-chip"
+                        onClick={() => insertVariable(field.key)}
                       >
-                        <button
-                          type="button"
-                          className="variable-chip"
-                          onClick={() => insertVariable(field.key)}
-                        >
-                          {`{${field.key}}`}
-                        </button>
-                      </Tooltip>
-                    ))}
-                  </div>
+                        {`{${field.key}}`}
+                      </button>
+                    </Tooltip>
+                  ))}
                 </div>
-              ))}
+              </div>
+            ))}
+          </Col>
+        </Row>
 
-              <NamingOptionsPanel
-                configValues={configValues}
-                onUpdateConfig={(patch) => void updateConfig(patch)}
-              />
-            </Card>
-          </Space>
-        </Col>
-        <Col xs={24} xl={14} xxl={15}>
-          <div className="ani-sticky-preview">
-            <Card
-              id="sec-preview"
-              data-section
-              title="实时预览"
+        <NamingOptionsPanel
+          configValues={configValues}
+          onUpdateConfig={(patch) => void updateConfig(patch)}
+        />
+      </Card>
+
+      <Card
+        id="sec-preview"
+        data-section
+        title="实时预览"
               extra={
                 <Space wrap size={8}>
                   {preview?.is_sample && <Tag style={{ marginInlineEnd: 0 }}>内置示例</Tag>}
@@ -1624,27 +1664,61 @@ export default function TemplatePage({
         ) : filteredEntries.length === 0 ? (
           <Empty description="没有符合筛选条件的条目" />
         ) : (
-          <Collapse
-            defaultActiveKey={previewGroups.map((group) => group.key)}
-            items={previewGroups.map((group) => {
-              const ids = group.entries.map((entry) => entry.entry_id);
-              const picked = ids.filter((id) => activeChecked.includes(id)).length;
-              return {
-                key: group.key,
-                label: (
-                  <Space>
-                    <Checkbox
-                      checked={picked === ids.length}
-                      indeterminate={picked > 0 && picked < ids.length}
-                      onClick={(event) => event.stopPropagation()}
-                      onChange={(event) => toggleMany(ids, event.target.checked)}
-                    />
-                    <Text strong>{group.title}</Text>
-                    {group.year && <Tag color="blue">{group.year}</Tag>}
-                    <Tag>{ids.length} 个条目</Tag>
-                    {picked > 0 && <Tag color="green">已选 {picked}</Tag>}
-                  </Space>
-                ),
+          <>
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 10,
+                flexWrap: "wrap",
+                padding: "7px 12px",
+                marginBottom: 8,
+                borderRadius: 8,
+                background: "var(--ani-subtle)",
+                border: "1px solid var(--ani-border)",
+              }}
+            >
+              <Checkbox
+                checked={filteredEntries.length > 0 && filteredSelected === filteredEntries.length}
+                indeterminate={filteredSelected > 0 && filteredSelected < filteredEntries.length}
+                onChange={(event) =>
+                  toggleMany(
+                    filteredEntries.map((entry) => entry.entry_id),
+                    event.target.checked,
+                  )
+                }
+              >
+                <Text strong style={{ fontSize: 13 }}>
+                  全选当前列表
+                </Text>
+                <Text type="secondary" style={{ marginLeft: 8, fontSize: 12 }}>
+                  已选 {filteredSelected} / {filteredEntries.length} 项（共 {previewGroups.length} 组）
+                </Text>
+              </Checkbox>
+            </div>
+            <Collapse
+              defaultActiveKey={previewGroups.map((group) => group.key)}
+              items={previewGroups.map((group) => {
+                const ids = group.entries.map((entry) => entry.entry_id);
+                const picked = ids.filter((id) => activeChecked.includes(id)).length;
+                return {
+                  key: group.key,
+                  label: (
+                    <Space size={8} wrap>
+                      <span onClick={(event) => event.stopPropagation()}>
+                        <Checkbox
+                          checked={ids.length > 0 && picked === ids.length}
+                          indeterminate={picked > 0 && picked < ids.length}
+                          onChange={(event) => toggleMany(ids, event.target.checked)}
+                        />
+                      </span>
+                      <Text strong>{group.title}</Text>
+                      {group.year && <Tag color="blue">{group.year}</Tag>}
+                      <Tag>{ids.length} 个条目</Tag>
+                      {picked > 0 && <Tag color="green">已选 {picked}</Tag>}
+                    </Space>
+                  ),
                 children: (
                   <Table
                     rowKey="entry_id"
@@ -1682,32 +1756,80 @@ export default function TemplatePage({
                 ),
               };
             })}
-          />
+            />
+          </>
         )}
           </>
         ) : (
           <div>
-            <Space wrap style={{ marginBottom: 10 }}>
-              <Button size="small" onClick={() => setExpandedKeys(previewTree.folderKeys)}>
-                全部展开
-              </Button>
-              <Button size="small" onClick={() => setExpandedKeys([])}>
-                全部收起
-              </Button>
-            </Space>
             {previewEntries.length === 0 || previewTree.total === 0 ? (
               <Empty description="本页还没有条目，请先在「匹配作品」页勾选作品并点「下一步：带出」" />
             ) : (
-              <Tree
-                className="preview-tree"
-                treeData={previewTree.treeData}
-                expandedKeys={expandedKeys}
-                onExpand={(keys) => setExpandedKeys(keys as string[])}
-                height={620}
-                selectable={false}
-                blockNode
-                showLine
-              />
+              <>
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 10,
+                    flexWrap: "wrap",
+                    padding: "7px 12px",
+                    marginBottom: 8,
+                    borderRadius: 8,
+                    background: "var(--ani-subtle)",
+                    border: "1px solid var(--ani-border)",
+                  }}
+                >
+                  <Checkbox
+                    checked={
+                      previewTree.selectableEntryIds.length > 0 &&
+                      treeSelectedEntryCount === previewTree.selectableEntryIds.length
+                    }
+                    indeterminate={
+                      treeSelectedEntryCount > 0 &&
+                      treeSelectedEntryCount < previewTree.selectableEntryIds.length
+                    }
+                    disabled={previewTree.selectableEntryIds.length === 0}
+                    onChange={(event) =>
+                      toggleMany(previewTree.selectableEntryIds, event.target.checked)
+                    }
+                  >
+                    <Text strong style={{ fontSize: 13 }}>
+                      全选目录树
+                    </Text>
+                    <Text type="secondary" style={{ marginLeft: 8, fontSize: 12 }}>
+                      已选 {treeSelectedEntryCount} / {previewTree.selectableEntryIds.length} 个条目
+                      （共 {previewTree.total} 个文件）
+                    </Text>
+                  </Checkbox>
+                  <Space size={6}>
+                    <Button size="small" onClick={() => setExpandedKeys(previewTree.folderKeys)}>
+                      全部展开
+                    </Button>
+                    <Button size="small" onClick={() => setExpandedKeys([])}>
+                      全部收起
+                    </Button>
+                  </Space>
+                </div>
+                <Tree
+                  className="preview-tree"
+                  checkable
+                  checkedKeys={treeCheckedKeys}
+                  onCheck={(_, info) => {
+                    const ids = previewTree.nodeEntryIds.get(String(info.node.key)) ?? [];
+                    if (ids.length > 0) {
+                      toggleMany(ids, info.checked);
+                    }
+                  }}
+                  treeData={previewTree.treeData}
+                  expandedKeys={expandedKeys}
+                  onExpand={(keys) => setExpandedKeys(keys as string[])}
+                  height={620}
+                  selectable={false}
+                  blockNode
+                  showLine
+                />
+              </>
             )}
           </div>
         )}
@@ -1720,10 +1842,7 @@ export default function TemplatePage({
             description="需要回退时，到下面的「执行记录」里点「撤销」。"
           />
         )}
-            </Card>
-          </div>
-        </Col>
-      </Row>
+      </Card>
 
       {progress && (
         <Card

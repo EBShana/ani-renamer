@@ -42,6 +42,13 @@ FIELD_SPECS: list[FieldSpec] = [
     FieldSpec("audio", "音频编码", "technical", "FLAC", "如 FLAC / AAC / DTS"),
     FieldSpec("bit_depth", "位深", "technical", "10bit", "如 8bit / 10bit"),
     FieldSpec("version", "版本号", "technical", "2", "v2 / v3 等修正版本"),
+    FieldSpec(
+        "edition",
+        "版本 / 剪辑版",
+        "technical",
+        "On Air",
+        "如 On Air / Video / Director's Cut / Uncensored / Festival Ver，用于区分同集或同电影的不同版本",
+    ),
     FieldSpec("special_type", "特典类型", "special", "SP", "如 SP / OVA / NCOP / PV"),
     FieldSpec("special_no", "特典序号", "special", "1", "特典编号"),
     FieldSpec(

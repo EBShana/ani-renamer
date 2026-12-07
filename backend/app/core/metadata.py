@@ -872,3 +872,52 @@ def resolve_tmdb_from_bangumi(bgm_meta: dict, api_key: str, language: str = "zh-
             break
 
     return best if best is not None and best_score >= 5 else None
+
+
+def resolve_bangumi_from_tmdb(tmdb_meta: dict, token: str = "") -> int | None:
+    """用 TMDB 条目信息自动反查最匹配的 Bangumi subject_id（用于补齐中文简介/单集/声优/评分）。"""
+    if not isinstance(tmdb_meta, dict):
+        return None
+    queries: list[str] = []
+    for candidate_q in (tmdb_meta.get("original_name"), tmdb_meta.get("name")):
+        text = str(candidate_q or "").strip()
+        if text and text not in queries:
+            queries.append(text)
+    if not queries:
+        return None
+
+    target_year = tmdb_meta.get("year")
+    best_id: int | None = None
+    best_score = -1
+    for query in queries:
+        try:
+            candidates = search_bangumi(query, token)
+        except MetadataError:
+            continue
+        q_low = query.lower()
+        for item in candidates:
+            cid = int(item.get("id") or 0)
+            if cid <= 0:
+                continue
+            score = 0
+            c_name = str(item.get("name") or "").strip().lower()
+            c_orig = str(item.get("original_name") or "").strip().lower()
+            if c_name == q_low or c_orig == q_low:
+                score += 6
+            elif q_low in c_name or q_low in c_orig or (c_orig and c_orig in q_low):
+                score += 3
+            c_year = item.get("year")
+            if target_year and c_year:
+                diff = abs(int(target_year) - int(c_year))
+                if diff == 0:
+                    score += 3
+                elif diff <= 1:
+                    score += 1
+                else:
+                    score -= 1
+            if score > best_score:
+                best_score = score
+                best_id = cid
+        if best_score >= 8:
+            break
+    return best_id if best_id is not None and best_score >= 6 else None

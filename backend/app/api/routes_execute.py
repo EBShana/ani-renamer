@@ -43,6 +43,7 @@ from ..store import (
     operation_conflict_items,
     operation_item_counts,
     record_decision,
+    release_run,
     reset_operation_items,
     save_operation,
     set_operation_batches,
@@ -265,15 +266,13 @@ def execute(payload: ExecuteRequest) -> dict:
         groups=groups,
         policy=policy,
     )
-    manager.start(operation_id, policy, keep_empty_dirs)
-    if not manager.running():
-        set_operation_status(operation_id, "interrupted")
-        raise HTTPException(status_code=409, detail="启动执行任务失败，请稍后重试")
+    run_id = ""
     if payload.scan_id:
         run = ensure_run(payload.scan_id, naming_preset_id=preset["id"])
-        claim_run(run["id"], operation_id)
+        run_id = str(run["id"])
+        claim_run(run_id, operation_id)
         update_run(
-            run["id"],
+            run_id,
             stage="execute",
             operation_id=operation_id,
             preset_id=preset["id"],
@@ -286,6 +285,11 @@ def execute(payload: ExecuteRequest) -> dict:
                 },
             },
         )
+    if not manager.start(operation_id, policy, keep_empty_dirs):
+        if run_id:
+            release_run(run_id, operation_id)
+        set_operation_status(operation_id, "interrupted")
+        raise HTTPException(status_code=409, detail="启动执行任务失败，请稍后重试")
     return {
         "preset_id": preset["id"],
         "preset_name": preset["name"],

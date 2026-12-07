@@ -37,6 +37,14 @@ class MoveRequest(BaseModel):
 @router.post("/queue/move")
 def move_entries(payload: MoveRequest) -> dict:
     scan = _scan_or_404(payload.scan_id)
+    selected = {str(entry_id) for entry_id in payload.entry_ids}
+    from_stages = sorted(
+        {
+            str(entry.get("stage") or "")
+            for entry in queue.get_entries(scan)
+            if str(entry.get("entry_id") or "") in selected and entry.get("stage")
+        }
+    )
     try:
         moved = queue.move(scan, payload.entry_ids, payload.to_stage)
     except ValueError as exc:
@@ -49,7 +57,7 @@ def move_entries(payload: MoveRequest) -> dict:
             stage=payload.to_stage,
             snapshot_patch={
                 payload.to_stage: {
-                    "from": payload.from_stage,
+                    "from": from_stages[0] if len(from_stages) == 1 else ",".join(from_stages),
                     "moved": moved,
                 }
             },

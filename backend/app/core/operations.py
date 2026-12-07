@@ -515,7 +515,7 @@ class OperationManager:
                     refresh_summary(operation_id)
                     _release_run(operation_id, "paused")
                     return
-                batch = pending_operation_items(operation_id)[:batch_size]
+                batch = pending_operation_items(operation_id, limit=batch_size)
                 if not batch:
                     break
                 batch_index += 1
@@ -553,7 +553,7 @@ class OperationManager:
                         _release_run(operation_id, "paused")
                         return
                 # 批与批之间等待：网盘场景可减少同时进行的请求量
-                if batch_delay > 0 and pending_operation_items(operation_id):
+                if batch_delay > 0 and pending_operation_items(operation_id, limit=1):
                     time.sleep(batch_delay)
             write_conn.close()
             self._finish(operation_id, policy, groups, keep_empty_dirs)

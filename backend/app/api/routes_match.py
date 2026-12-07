@@ -321,30 +321,37 @@ def _apply_meta(
     rows: list[dict],
     tmdb_id: int,
     media_type: str,
+    *,
+    persist: bool = True,
+    prefetched_meta: dict | None = None,
 ) -> tuple[dict, int, list[str]]:
-    settings = _settings_for(scan)
-    api_key = str(settings.get("providers.tmdb_api_key") or "")
-    language = str(settings.get("providers.tmdb_lang") or "zh-CN")
-    if media_type == "movie":
-        meta = fetch_movie(tmdb_id, api_key, language)
+    if prefetched_meta is not None:
+        meta = prefetched_meta
     else:
-        seasons = [int(item) for item in group.get("seasons") or []]
-        if group.get("special_count"):
-            seasons.append(0)
-        if not seasons:
-            seasons = [1]
-        meta = fetch_tv(tmdb_id, api_key, language, seasons)
-    # 作品名语言回退：简体 → 繁体 → 日文原名 → 英文（顺序来自设置）。
-    # 名字一律取 TMDB 返回值，AI 不参与生成。
-    meta = resolve_display_name(meta, api_key, name_language_order(settings), language)
+        settings = _settings_for(scan)
+        api_key = str(settings.get("providers.tmdb_api_key") or "")
+        language = str(settings.get("providers.tmdb_lang") or "zh-CN")
+        if media_type == "movie":
+            meta = fetch_movie(tmdb_id, api_key, language)
+        else:
+            seasons = [int(item) for item in group.get("seasons") or []]
+            if group.get("special_count"):
+                seasons.append(0)
+            if not seasons:
+                seasons = [1]
+            meta = fetch_tv(tmdb_id, api_key, language, seasons)
+        # 作品名语言回退：简体 → 繁体 → 日文原名 → 英文（顺序来自设置）。
+        # 名字一律取 TMDB 返回值，AI 不参与生成。
+        meta = resolve_display_name(meta, api_key, name_language_order(settings), language)
 
     updates, missing = build_updates(rows, meta)
-    updated = apply_field_updates(scan["scan_id"], updates)
+    updated = apply_field_updates(scan["scan_id"], updates, persist=False)
     # 作品锚点：把「名称写法 → TMDB 编号」记下来，下次扫描不必重新搜索
     _remember_anchor(rows, group, meta)
     # 季号规则：单季自动定季，多季等用户确认，换 TMDB 作品时作废旧选择
     _record_season_state(scan, group["group_id"], meta)
-    save_scan(scan)
+    if persist:
+        save_scan(scan)
     return meta, updated, missing
 
 
@@ -370,11 +377,13 @@ def _apply_meta_with_retry(
     rows: list[dict],
     tmdb_id: int,
     media_type: str,
+    *,
+    persist: bool = True,
 ) -> tuple[dict, int, list[str]]:
     """自动匹配套用失败时重试一次，主要应对 TMDB 临时限流 / 网络抖动。"""
     for attempt in range(2):
         try:
-            return _apply_meta(scan, group, rows, tmdb_id, media_type)
+            return _apply_meta(scan, group, rows, tmdb_id, media_type, persist=persist)
         except MetadataError as exc:
             if attempt == 0 and _retryable(exc):
                 time.sleep(1.0)
@@ -406,7 +415,7 @@ def match_apply(payload: ApplyRequest) -> dict:
     group, rows = _group_or_404(scan, payload.group_id)
     try:
         meta, updated, missing = _apply_meta(
-            scan, group, rows, payload.tmdb_id, payload.media_type
+            scan, group, rows, payload.tmdb_id, payload.media_type, persist=False
         )
     except MetadataError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -451,12 +460,64 @@ def match_apply_batch(payload: BatchApplyRequest) -> dict:
     if not group_ids:
         raise HTTPException(status_code=400, detail="请先选择要匹配的作品组")
 
-    results: list[dict] = []
+    # 同一批套用同一部 TMDB 作品：提前把全部组需要的季合并拉取一次，避免重复请求 TMDB
+    resolved_targets: list[tuple[str, dict | None, list[dict], str]] = []
+    union_seasons: set[int] = set()
     for group_id in group_ids:
         try:
             group, rows = _group_or_404(scan, group_id)
+            resolved_targets.append((group_id, group, rows, ""))
+            if payload.media_type != "movie":
+                for item in group.get("seasons") or []:
+                    union_seasons.add(int(item))
+                if group.get("special_count"):
+                    union_seasons.add(0)
+        except Exception as exc:
+            detail = exc.detail if isinstance(exc, HTTPException) else str(exc)
+            resolved_targets.append((group_id, None, [], str(detail)))
+
+    shared_meta: dict | None = None
+    shared_error = ""
+    if any(group is not None for _, group, _, _ in resolved_targets):
+        try:
+            settings = _settings_for(scan)
+            api_key = str(settings.get("providers.tmdb_api_key") or "")
+            language = str(settings.get("providers.tmdb_lang") or "zh-CN")
+            if payload.media_type == "movie":
+                raw_meta = fetch_movie(payload.tmdb_id, api_key, language)
+            else:
+                seasons = sorted(union_seasons) or [1]
+                raw_meta = fetch_tv(payload.tmdb_id, api_key, language, seasons)
+            shared_meta = resolve_display_name(
+                raw_meta, api_key, name_language_order(settings), language
+            )
+        except Exception as exc:
+            shared_error = str(exc)
+
+    results: list[dict] = []
+    for group_id, group, rows, err in resolved_targets:
+        if group is None:
+            results.append({"group_id": group_id, "title": "", "ok": False, "error": err})
+            continue
+        if shared_error:
+            results.append(
+                {
+                    "group_id": group_id,
+                    "title": str(group.get("title") or ""),
+                    "ok": False,
+                    "error": shared_error,
+                }
+            )
+            continue
+        try:
             meta, updated, missing = _apply_meta(
-                scan, group, rows, payload.tmdb_id, payload.media_type
+                scan,
+                group,
+                rows,
+                payload.tmdb_id,
+                payload.media_type,
+                persist=False,
+                prefetched_meta=shared_meta,
             )
             results.append(
                 {
@@ -480,7 +541,7 @@ def match_apply_batch(payload: BatchApplyRequest) -> dict:
             results.append(
                 {
                     "group_id": group_id,
-                    "title": "",
+                    "title": str(group.get("title") or ""),
                     "ok": False,
                     "error": str(detail),
                 }
@@ -672,6 +733,15 @@ def match_auto(payload: AutoRequest) -> dict:
     ]
     targets = targets[: max(1, min(payload.limit, MAX_AUTO_GROUPS))]
 
+    rows_by_work_id: dict[str, list[dict]] = {}
+    for file_row in scan.get("files", []):
+        if file_row.get("category") != "video":
+            continue
+        ident = file_row.get("identify") if isinstance(file_row.get("identify"), dict) else {}
+        wid = str(ident.get("work_id") or "")
+        if wid:
+            rows_by_work_id.setdefault(wid, []).append(file_row)
+
     results: list[dict] = []
     anchors = _anchor_index()
     for group in targets:
@@ -692,7 +762,9 @@ def match_auto(payload: AutoRequest) -> dict:
             results.append(entry)
             continue
 
-        rows = find_group(scan.get("files", []), group["group_id"])
+        rows = rows_by_work_id.get(group["group_id"]) or find_group(
+            scan.get("files", []), group["group_id"]
+        )
         anchor = _anchor_for_group(group, rows, anchors)
         if anchor is not None:
             try:
@@ -702,6 +774,7 @@ def match_auto(payload: AutoRequest) -> dict:
                     rows,
                     int(anchor["tmdb_id"]),
                     str(anchor.get("media_type") or "tv"),
+                    persist=False,
                 )
             except MetadataError as exc:
                 entry["message"] = f"已记住的作品读取失败：{exc}，改为重新搜索"
@@ -718,7 +791,12 @@ def match_auto(payload: AutoRequest) -> dict:
         def apply_candidate(candidate: dict) -> bool:
             try:
                 meta, updated, missing = _apply_meta_with_retry(
-                    scan, group, rows, int(candidate["id"]), str(candidate["media_type"])
+                    scan,
+                    group,
+                    rows,
+                    int(candidate["id"]),
+                    str(candidate["media_type"]),
+                    persist=False,
                 )
             except MetadataError as exc:
                 entry["message"] = f"自动套用失败：{exc}，请在下方候选中手动选择"

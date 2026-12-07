@@ -40,13 +40,6 @@ import type {
   MatchGroup,
   MergeInfo,
   ParsedFile,
-  PatternApplyResult,
-  PatternCheckItem,
-  PatternDecisionRecord,
-  PatternDecisionValue,
-  PatternFileValues,
-  PatternProposeResult,
-  PatternSampleRow,
   QueueView,
   ScanPayload,
   SeasonPlanCluster,
@@ -54,6 +47,8 @@ import type {
 import UnassignedPanel from "./UnassignedPanel";
 import type { AssignPayload } from "./UnassignedPanel";
 import PageSections from "../components/SectionNav";
+import PatternAnalysisSection from "../components/match/PatternAnalysisSection";
+import SeasonPlanModal from "../components/match/SeasonPlanModal";
 import ListFilterBar, { EMPTY_FILTER, type ListFilterValue } from "../listFilters";
 
 const { Text, Title } = Typography;
@@ -67,187 +62,6 @@ const NAME_SOURCE_LABELS: Record<string, string> = {
   "en-US": "英文",
   manual: "手动改名",
 };
-
-const PATTERN_KIND_LABELS: Record<string, string> = {
-  episode: "正片",
-  special: "特典",
-  movie: "剧场版",
-  collection: "合集",
-  unknown: "未识别",
-};
-
-type PatternDirStatus =
-  | "pending"
-  | "proposal"
-  | "candidate_only"
-  | "abandoned"
-  | "cached"
-  | "applied";
-
-const PATTERN_STATUS_META: Record<PatternDirStatus, { label: string; color?: string }> = {
-  pending: { label: "未分析" },
-  proposal: { label: "可应用", color: "green" },
-  candidate_only: { label: "只能当候选", color: "orange" },
-  abandoned: { label: "已放弃" },
-  cached: { label: "已套用缓存", color: "blue" },
-  applied: { label: "已应用", color: "blue" },
-};
-
-const PATTERN_FIELD_LABELS: Record<string, string> = {
-  kind: "类型",
-  episode: "集号",
-  season: "季号",
-  special_no: "特典序号",
-  version: "版本",
-};
-
-interface PatternDirRow {
-  key: string;
-  group_id: string;
-  group_name: string;
-  dir_rel: string;
-  count: number;
-  movies: number;
-  cached: boolean;
-  applied: boolean;
-  source_label: string;
-}
-
-const dirOfFile = (row: ParsedFile) => {
-  const parts = String(row.rel_path || "").replace(/\\/g, "/").split("/").filter(Boolean);
-  return parts.slice(0, -1).join("/");
-};
-
-const patternKey = (groupId: string, dirRel: string) => `${groupId}||${dirRel}`;
-
-const humanError = (error: unknown, fallback: string) => {
-  const text = error instanceof Error ? error.message : "";
-  return /[\u4e00-\u9fa5]/.test(text) ? text : fallback;
-};
-
-const describeValues = (values: PatternFileValues) => {
-  const parts: string[] = [];
-  if (values.kind) parts.push(PATTERN_KIND_LABELS[values.kind] ?? values.kind);
-  if (values.season !== null && values.season !== undefined) {
-    parts.push(`第 ${values.season} 季`);
-  }
-  if (values.episode !== null && values.episode !== undefined && values.episode !== "") {
-    parts.push(`第 ${values.episode} 集`);
-  }
-  if (values.special_no !== null && values.special_no !== undefined) {
-    parts.push(`特典 ${values.special_no}`);
-  }
-  if (values.version !== null && values.version !== undefined && values.version !== "") {
-    parts.push(`v${values.version}`);
-  }
-  return parts.length ? parts.join(" · ") : "未识别";
-};
-
-const patternCheckColumns: ColumnsType<PatternCheckItem> = [
-  { title: "检查项", dataIndex: "label", width: 230 },
-  {
-    title: "结果",
-    dataIndex: "ok",
-    width: 90,
-    render: (ok: boolean) => <Tag color={ok ? "green" : "red"}>{ok ? "通过" : "没通过"}</Tag>,
-  },
-  {
-    title: "说明",
-    dataIndex: "detail",
-    render: (value: string, record) => (
-      <div>
-        <Text style={{ fontSize: 12 }}>{value}</Text>
-        {record.examples?.length > 0 && (
-          <div>
-            <Text type="secondary" style={{ fontSize: 12 }}>
-              {record.examples.join("、")}
-            </Text>
-          </div>
-        )}
-      </div>
-    ),
-  },
-];
-
-const patternSampleColumns: ColumnsType<PatternSampleRow> = [
-  {
-    title: "原文件名",
-    dataIndex: "original",
-    width: 210,
-    render: (value: string, record) => (
-      <div>
-        <div className="preview-name" style={{ wordBreak: "break-all", fontSize: 12 }}>
-          {value}
-        </div>
-        <Text type="secondary" style={{ fontSize: 12 }}>
-          {record.position}
-        </Text>
-      </div>
-    ),
-  },
-  {
-    title: "新文件名 / 路径",
-    width: 260,
-    render: (_, record) =>
-      record.new_name ? (
-        <div>
-          <div className="preview-name" style={{ wordBreak: "break-all", fontSize: 12 }}>
-            {record.new_name}
-          </div>
-          <Text type="secondary" style={{ fontSize: 12 }} ellipsis={{ tooltip: record.new_path }}>
-            {record.new_path}
-          </Text>
-        </div>
-      ) : (
-        <Text type="secondary" style={{ fontSize: 12 }}>
-          没有生成新文件名
-        </Text>
-      ),
-  },
-  {
-    title: "判断依据",
-    width: 210,
-    render: (_, record) =>
-      record.evidence.length ? (
-        <Text style={{ fontSize: 12 }}>{record.evidence.join("；")}</Text>
-      ) : (
-        <Text type="secondary" style={{ fontSize: 12 }}>
-          —
-        </Text>
-      ),
-  },
-  {
-    title: "可疑提示",
-    width: 150,
-    render: (_, record) =>
-      record.suspects.length ? (
-        <Tag color="orange" style={{ whiteSpace: "normal" }}>
-          {record.suspects.join("；")}
-        </Tag>
-      ) : (
-        <Text type="secondary" style={{ fontSize: 12 }}>
-          未发现
-        </Text>
-      ),
-  },
-  {
-    title: "内置 / AI 对照",
-    width: 230,
-    render: (_, record) => (
-      <div style={{ fontSize: 12 }}>
-        <div>内置：{describeValues(record.builtin)}</div>
-        <div>AI：{describeValues(record.ai)}</div>
-      </div>
-    ),
-  },
-  {
-    title: "改动",
-    dataIndex: "changed",
-    width: 90,
-    render: (changed: boolean) =>
-      changed ? <Tag color="orange">会改动</Tag> : <Tag>不变</Tag>,
-  },
-];
 
 interface Props {
   scan: ScanPayload | null;
@@ -301,10 +115,6 @@ export default function MatchPage({
   const [renaming, setRenaming] = useState(false);
   const [seasonPlans, setSeasonPlans] = useState<SeasonPlanCluster[]>([]);
   const [planCluster, setPlanCluster] = useState<SeasonPlanCluster | null>(null);
-  const [planChoices, setPlanChoices] = useState<Record<string, number | undefined>>({});
-  const [planNotes, setPlanNotes] = useState<Record<string, string>>({});
-  const [planAiLoading, setPlanAiLoading] = useState(false);
-  const [planApplying, setPlanApplying] = useState(false);
   const [applyingGroup, setApplyingGroup] = useState("");
   const [seasonSaving, setSeasonSaving] = useState("");
   const [seasonAi, setSeasonAi] = useState<
@@ -317,13 +127,6 @@ export default function MatchPage({
   const [aiMatchOpen, setAiMatchOpen] = useState(false);
   const [aiMatchSuggestions, setAiMatchSuggestions] = useState<AiMatchSuggestion[]>([]);
   const [aiMatchNote, setAiMatchNote] = useState("");
-  const [patternResults, setPatternResults] = useState<Record<string, PatternProposeResult>>({});
-  const [patternDecisions, setPatternDecisions] = useState<Record<string, PatternDecisionRecord>>({});
-  const [patternTarget, setPatternTarget] = useState<PatternDirRow | null>(null);
-  const [patternOpen, setPatternOpen] = useState(false);
-  const [patternBusy, setPatternBusy] = useState("");
-  const [patternDecisionSaving, setPatternDecisionSaving] = useState("");
-  const [patternApplying, setPatternApplying] = useState(false);
 
   const loadGroups = async (scanId: string) => {
     setLoading(true);
@@ -365,28 +168,6 @@ export default function MatchPage({
     await loadPlan(scanId);
     await reloadQueue();
   };
-
-  const loadPatternMeta = async () => {
-    try {
-      const result = await api.aiPatterns();
-      const map: Record<string, PatternDecisionRecord> = {};
-      for (const item of result.decisions) {
-        map[patternKey(item.group_id, item.dir_rel)] = item;
-      }
-      setPatternDecisions(map);
-    } catch {
-      // 读不到取舍记录不影响匹配主流程，目录状态会按扫描结果显示
-    }
-  };
-
-  useEffect(() => {
-    if (scan) {
-      void loadPatternMeta();
-    } else {
-      setPatternResults({});
-      setPatternDecisions({});
-    }
-  }, [scan?.scan_id]);
 
   useEffect(() => {
     api.aiStatus().then(setAiStatus).catch(() => setAiStatus(null));
@@ -779,121 +560,16 @@ export default function MatchPage({
   };
 
   const openSeasonPlan = (cluster: SeasonPlanCluster) => {
-    const choices: Record<string, number | undefined> = {};
-    for (const group of cluster.groups) {
-      if (group.manual) continue;
-      choices[group.group_id] = group.proposed_season ?? undefined;
-    }
-    setPlanChoices(choices);
-    setPlanNotes({});
     setPlanCluster(cluster);
   };
 
-  const runPlanAi = async () => {
-    if (!scan || !planCluster) return;
-    if (!aiStatus?.configured) {
-      message.warning(aiStatus?.message ?? "AI 辅助还没配置，请先到设置页填写");
-      return;
-    }
-    setPlanAiLoading(true);
-    const choices = { ...planChoices };
-    const notes = { ...planNotes };
-    try {
-      for (const group of planCluster.groups) {
-        if (group.manual) continue;
-        try {
-          const result = await api.aiSeasonSuggest({
-            scan_id: scan.scan_id,
-            work_id: group.group_id,
-            title: planCluster.name || group.title,
-            year: group.year,
-            seasons: planCluster.seasons,
-          });
-          if (result.season !== null) {
-            choices[group.group_id] = result.season;
-            notes[group.group_id] = `AI 建议第 ${result.season} 季${
-              result.reason ? `：${result.reason}` : ""
-            }，确认后才会生效`;
-          } else {
-            notes[group.group_id] = result.message || "AI 没能确定季号，请手动选择";
-          }
-        } catch (error) {
-          notes[group.group_id] = `AI 判断失败：${(error as Error).message}`;
-        }
-      }
-      setPlanChoices(choices);
-      setPlanNotes(notes);
-    } finally {
-      setPlanAiLoading(false);
-    }
+  const handleSeasonPlanApplied = async (latestGroups: MatchGroup[]) => {
+    if (!scan) return;
+    setGroups(latestGroups);
+    const fresh = await api.getScan(scan.scan_id);
+    onScanUpdate(fresh);
+    await loadPlan(scan.scan_id);
   };
-
-  const applySeasonPlan = async () => {
-    if (!scan || !planCluster) return;
-    const pending = planCluster.groups.filter(
-      (group) =>
-        !group.manual &&
-        planChoices[group.group_id] !== undefined &&
-        planChoices[group.group_id] !== group.season_choice,
-    );
-    if (!pending.length) {
-      message.info("没有需要分配的季号：可以先用 AI 判断或手动选择");
-      return;
-    }
-    setPlanApplying(true);
-    const failures: string[] = [];
-    let latestGroups = groups;
-    let done = 0;
-    try {
-      for (const group of pending) {
-        const season = planChoices[group.group_id];
-        if (season === undefined) continue;
-        try {
-          const result = await api.matchSeason({
-            scan_id: scan.scan_id,
-            group_id: group.group_id,
-            season,
-          });
-          latestGroups = result.groups;
-          done += 1;
-        } catch (error) {
-          failures.push(`${group.title}：${(error as Error).message}`);
-        }
-      }
-      setGroups(latestGroups);
-      const fresh = await api.getScan(scan.scan_id);
-      onScanUpdate(fresh);
-      await loadPlan(scan.scan_id);
-      setPlanCluster(null);
-      if (failures.length) {
-        message.warning(`已分配 ${done} 组，${failures.length} 组失败：${failures.join("；")}`);
-      } else {
-        message.success(`已为 ${done} 组分配季号`);
-      }
-    } finally {
-      setPlanApplying(false);
-    }
-  };
-
-  const planCollisions = (() => {
-    if (!planCluster) return [];
-    const bucket = new Map<string, { season: number; episode: number; titles: Set<string> }>();
-    for (const group of planCluster.groups) {
-      const season = group.manual
-        ? group.season_choice ?? group.current_season
-        : planChoices[group.group_id] ?? group.current_season;
-      for (const episode of group.episodes) {
-        const key = `${season}:${episode}`;
-        const entry = bucket.get(key) ?? { season, episode, titles: new Set<string>() };
-        entry.titles.add(group.title);
-        bucket.set(key, entry);
-      }
-    }
-    return [...bucket.values()]
-      .filter((item) => item.titles.size > 1)
-      .map((item) => ({ season: item.season, episode: item.episode, groups: [...item.titles] }))
-      .sort((a, b) => a.season - b.season || a.episode - b.episode);
-  })();
 
   const suggestSeason = async (group: MatchGroup) => {
     if (!scan) return;
@@ -986,66 +662,100 @@ export default function MatchPage({
     if (candidate) applyFor(group, candidate, true);
   };
 
-  const matchEntries = (queue?.entries ?? []).filter((entry) => entry.stage === "match");
-  const workIdsWithMatch = new Set(
-    matchEntries.map((entry) => entry.work_id).filter(Boolean) as string[],
+  const matchEntries = useMemo(
+    () => (queue?.entries ?? []).filter((entry) => entry.stage === "match"),
+    [queue],
   );
-  const visibleGroups = groups.filter((group) => workIdsWithMatch.has(group.group_id));
+  const workIdsWithMatch = useMemo(
+    () => new Set(matchEntries.map((entry) => entry.work_id).filter(Boolean) as string[]),
+    [matchEntries],
+  );
+  const visibleGroups = useMemo(
+    () => groups.filter((group) => workIdsWithMatch.has(group.group_id)),
+    [groups, workIdsWithMatch],
+  );
 
-  const filesById = new Map<string, ParsedFile>((scan?.files ?? []).map((file) => [file.id, file]));
-  const workFiles = new Map<string, ParsedFile[]>();
-  const workDirGroups = new Map<string, string[]>();
-  for (const entry of matchEntries) {
-    const workId = entry.work_id || "";
-    if (!workId) continue;
-    const files = workFiles.get(workId) ?? [];
-    for (const fileId of entry.file_ids) {
-      const file = filesById.get(fileId);
-      if (file) files.push(file);
+  const filesById = useMemo(
+    () => new Map<string, ParsedFile>((scan?.files ?? []).map((file) => [file.id, file])),
+    [scan],
+  );
+  const { workFiles, workDirGroups } = useMemo(() => {
+    const filesMap = new Map<string, ParsedFile[]>();
+    const dirsMap = new Map<string, string[]>();
+    for (const entry of matchEntries) {
+      const workId = entry.work_id || "";
+      if (!workId) continue;
+      const files = filesMap.get(workId) ?? [];
+      for (const fileId of entry.file_ids) {
+        const file = filesById.get(fileId);
+        if (file) files.push(file);
+      }
+      filesMap.set(workId, files);
+      const dirs = dirsMap.get(workId) ?? [];
+      if (entry.group_id && !dirs.includes(entry.group_id)) dirs.push(entry.group_id);
+      dirsMap.set(workId, dirs);
     }
-    workFiles.set(workId, files);
-    const dirs = workDirGroups.get(workId) ?? [];
-    if (entry.group_id && !dirs.includes(entry.group_id)) dirs.push(entry.group_id);
-    workDirGroups.set(workId, dirs);
-  }
-  const groupOptions = Array.from(
-    new Set([...(scan?.groups ?? []).map((group) => group.id), ...matchEntries.map((entry) => entry.group_id || "")]),
-  )
-    .filter(Boolean)
-    .map((id) => ({
-      value: id,
-      label: (scan?.groups ?? []).find((group) => group.id === id)?.name || id,
-    }));
+    return { workFiles: filesMap, workDirGroups: dirsMap };
+  }, [matchEntries, filesById]);
 
-  const filteredGroups = visibleGroups.filter((group) => {
-    const text = filters.keyword.trim().toLowerCase();
-    if (text) {
-      const filenames = (workFiles.get(group.group_id) ?? []).map((file) => file.filename).join(" ");
-      const haystack = `${group.title} ${group.match?.name ?? ""} ${filenames}`.toLowerCase();
-      if (!haystack.includes(text)) return false;
-    }
-    if (filters.statuses.length) {
-      const status = group.match ? "matched" : group.needs_confirm ? "pending" : "unmatched";
-      if (!filters.statuses.includes(status)) return false;
-    }
-    if (filters.types.length) {
-      const type = group.video_count > 0 ? "video" : "other";
-      if (!filters.types.includes(type)) return false;
-    }
-    if (filters.groupIds.length) {
-      const dirs = workDirGroups.get(group.group_id) ?? [];
-      if (!dirs.some((id) => filters.groupIds.includes(id))) return false;
-    }
-    if (filters.selection === "selected" && !checkedWorks.includes(group.group_id)) return false;
-    if (filters.selection === "unselected" && checkedWorks.includes(group.group_id)) return false;
-    return true;
-  });
-  const filteredSelected = filteredGroups.filter((group) => checkedWorks.includes(group.group_id)).length;
+  const groupOptions = useMemo(() => {
+    const scanGroupName = new Map((scan?.groups ?? []).map((group) => [group.id, group.name]));
+    return Array.from(
+      new Set([
+        ...(scan?.groups ?? []).map((group) => group.id),
+        ...matchEntries.map((entry) => entry.group_id || ""),
+      ]),
+    )
+      .filter(Boolean)
+      .map((id) => ({
+        value: id,
+        label: scanGroupName.get(id) || id,
+      }));
+  }, [scan?.groups, matchEntries]);
+
+  const checkedWorkSet = useMemo(() => new Set(checkedWorks), [checkedWorks]);
+  const selectionDep = filters.selection !== "all" ? checkedWorkSet : null;
+
+  const filteredGroups = useMemo(
+    () =>
+      visibleGroups.filter((group) => {
+        const text = filters.keyword.trim().toLowerCase();
+        if (text) {
+          const filenames = (workFiles.get(group.group_id) ?? [])
+            .map((file) => file.filename)
+            .join(" ");
+          const haystack = `${group.title} ${group.match?.name ?? ""} ${filenames}`.toLowerCase();
+          if (!haystack.includes(text)) return false;
+        }
+        if (filters.statuses.length) {
+          const status = group.match ? "matched" : group.needs_confirm ? "pending" : "unmatched";
+          if (!filters.statuses.includes(status)) return false;
+        }
+        if (filters.types.length) {
+          const type = group.video_count > 0 ? "video" : "other";
+          if (!filters.types.includes(type)) return false;
+        }
+        if (filters.groupIds.length) {
+          const dirs = workDirGroups.get(group.group_id) ?? [];
+          if (!dirs.some((id) => filters.groupIds.includes(id))) return false;
+        }
+        if (filters.selection === "selected" && !(selectionDep?.has(group.group_id) ?? false))
+          return false;
+        if (filters.selection === "unselected" && (selectionDep?.has(group.group_id) ?? false))
+          return false;
+        return true;
+      }),
+    [visibleGroups, filters, workFiles, workDirGroups, selectionDep],
+  );
+  const filteredSelected = useMemo(
+    () => filteredGroups.filter((group) => checkedWorkSet.has(group.group_id)).length,
+    [filteredGroups, checkedWorkSet],
+  );
 
   const carryNext = async () => {
     if (!scan) return;
     const entryIds = matchEntries
-      .filter((entry) => entry.work_id && checkedWorks.includes(entry.work_id))
+      .filter((entry) => entry.work_id && checkedWorkSet.has(entry.work_id))
       .map((entry) => entry.entry_id);
     if (!entryIds.length) {
       message.warning("请先勾选要带出的作品");
@@ -1066,270 +776,6 @@ export default function MatchPage({
       setCarrying(false);
     }
   };
-
-  // ---- AI 命名规律：按「目录组 + 子目录」列出可分析的目录 ----
-  const patternDirs = useMemo<PatternDirRow[]>(() => {
-    if (!scan) return [];
-    const groupNames = new Map((scan.groups ?? []).map((item) => [item.id, item.name]));
-    const map = new Map<string, PatternDirRow>();
-    for (const file of scan.files ?? []) {
-      if (file.category !== "video") continue;
-      const groupId = String(file.group_id || "");
-      const dirRel = dirOfFile(file);
-      const key = patternKey(groupId, dirRel);
-      const row =
-        map.get(key) ?? {
-          key,
-          group_id: groupId,
-          group_name: groupNames.get(groupId) || groupId || "未分组",
-          dir_rel: dirRel,
-          count: 0,
-          movies: 0,
-          cached: false,
-          applied: false,
-          source_label: "",
-        };
-      row.count += 1;
-      if (String(file.kind) === "movie") row.movies += 1;
-      const candidate = file.pattern_candidate;
-      if (candidate?.source === "cache_hit" && candidate.auto_applied) {
-        row.cached = true;
-        row.source_label = candidate.source_label || "AI 规律（缓存命中）";
-      } else if (candidate?.confirmed) {
-        row.applied = true;
-        row.source_label = candidate.source_label || "AI 规律（已确认）";
-      }
-      map.set(key, row);
-    }
-    return [...map.values()].sort(
-      (a, b) =>
-        a.group_name.localeCompare(b.group_name, "zh-CN") ||
-        a.dir_rel.localeCompare(b.dir_rel, "zh-CN"),
-    );
-  }, [scan]);
-
-  const patternStatusOf = (dir: PatternDirRow): PatternDirStatus => {
-    const result = patternResults[dir.key];
-    if (result?.status === "proposal") return "proposal";
-    if (result?.status === "candidate_only") return "candidate_only";
-    if (result?.status === "abandoned") return "abandoned";
-    if (dir.cached) return "cached";
-    if (dir.applied) return "applied";
-    if (patternDecisions[dir.key]?.decision === "rejected") return "abandoned";
-    return "pending";
-  };
-
-  const patternResult = patternTarget ? patternResults[patternTarget.key] : null;
-
-  const analyzePattern = async (dir: PatternDirRow) => {
-    if (!scan) return;
-    setPatternBusy(dir.key);
-    try {
-      const result = await api.aiPatternPropose({
-        scan_id: scan.scan_id,
-        group_id: dir.group_id,
-        dir_rel: dir.dir_rel,
-      });
-      setPatternResults((prev) => ({ ...prev, [dir.key]: result }));
-      setPatternTarget(dir);
-      setPatternOpen(true);
-      if (result.status === "proposal") {
-        message.success("分析完成：5 项自检全部通过，确认后才会写入");
-      } else if (result.status === "candidate_only") {
-        message.warning("分析完成：只能当候选，不会自动写入");
-      } else {
-        message.warning(result.message || "这次分析没有通过，已整批放弃");
-      }
-    } catch (error) {
-      message.error(`分析失败：${humanError(error, "请检查 AI 设置后重试")}`);
-    } finally {
-      setPatternBusy("");
-    }
-  };
-
-  const openPatternResult = (dir: PatternDirRow) => {
-    setPatternTarget(dir);
-    setPatternOpen(true);
-  };
-
-  const decidePattern = async (decision: PatternDecisionValue) => {
-    if (!patternTarget) return;
-    const target = patternTarget;
-    setPatternDecisionSaving(decision);
-    try {
-      const entry = await api.aiPatternDecision({
-        group_id: target.group_id,
-        dir_rel: target.dir_rel,
-        decision,
-        structure: patternResults[target.key]?.structure,
-      });
-      setPatternDecisions((prev) => ({ ...prev, [target.key]: entry }));
-      if (decision === "rejected") {
-        setPatternResults((prev) => {
-          const next = { ...prev };
-          delete next[target.key];
-          return next;
-        });
-        message.success("已记下：不再提醒这个目录；需要时仍可重新分析");
-      } else if (decision === "later") {
-        message.info("已记下：稍后再看");
-      } else {
-        message.success("已记下：采用这条规律");
-        if (patternResults[target.key]?.status === "proposal") {
-          // 采用后直接进入写入确认；仍然要点「确认应用」才会改识别结果
-          confirmApplyPattern();
-        }
-      }
-    } catch (error) {
-      message.error(`记录失败：${humanError(error, "请稍后再试")}`);
-    } finally {
-      setPatternDecisionSaving("");
-    }
-  };
-
-  const confirmApplyPattern = () => {
-    if (!scan || !patternTarget || !patternResult?.structure) return;
-    const target = patternTarget;
-    const result = patternResult;
-    const written = Math.max(target.count - target.movies, 0);
-    Modal.confirm({
-      title: "确认应用这份命名规律？",
-      content: (
-        <div>
-          <div>
-            目录：{target.group_name} / {target.dir_rel || "（根目录）"}
-          </div>
-          <div style={{ marginTop: 8 }}>
-            将写入 <strong>{written}</strong> 行识别结果，跳过 <strong>{target.movies}</strong> 行（剧场版不参与）。
-          </div>
-          <div style={{ marginTop: 8, color: "var(--ani-text-tertiary)" }}>
-            只改识别结果，不改文件名。应用前会再自检一次，不通过就整批取消。
-          </div>
-        </div>
-      ),
-      okText: "确认应用",
-      cancelText: "先不应用",
-      onOk: async () => {
-        setPatternApplying(true);
-        try {
-          const applied: PatternApplyResult = await api.aiPatternApply({
-            scan_id: scan.scan_id,
-            group_id: target.group_id,
-            dir_rel: target.dir_rel,
-            structure: result.structure!,
-            source: "ai",
-          });
-          if (applied.written > 0) {
-            message.success(`已写入 ${applied.written} 行，跳过 ${applied.skipped} 行`);
-            setPatternOpen(false);
-            setPatternResults((prev) => {
-              const next = { ...prev };
-              delete next[target.key];
-              return next;
-            });
-            await refreshAfterIdentify(scan.scan_id);
-            await loadPatternMeta();
-          } else {
-            message.warning(applied.message || "没有写入任何内容");
-          }
-        } catch (error) {
-          message.error(`应用失败：${humanError(error, "请稍后再试")}`);
-        } finally {
-          setPatternApplying(false);
-        }
-      },
-    });
-  };
-
-  const patternColumns: ColumnsType<PatternDirRow> = [
-    {
-      title: "目录组",
-      dataIndex: "group_name",
-      width: 190,
-      render: (value: string) => <Text strong>{value}</Text>,
-    },
-    {
-      title: "子目录",
-      dataIndex: "dir_rel",
-      render: (value: string) => (
-        <span className="mono" style={{ wordBreak: "break-all", fontSize: 12 }}>
-          {value || "（根目录）"}
-        </span>
-      ),
-    },
-    {
-      title: "视频",
-      dataIndex: "count",
-      width: 110,
-      render: (value: number, record) => (
-        <Text type="secondary">
-          {value} 个{record.movies > 0 ? `（剧场版 ${record.movies}）` : ""}
-        </Text>
-      ),
-    },
-    {
-      title: "状态",
-      width: 130,
-      render: (_, record) => {
-        const status = patternStatusOf(record);
-        const meta = PATTERN_STATUS_META[status];
-        return (
-          <Space direction="vertical" size={0}>
-            <Tag color={meta.color}>{meta.label}</Tag>
-            {status === "abandoned" && (
-              <Text type="secondary" style={{ fontSize: 12 }}>
-                不再主动提醒
-              </Text>
-            )}
-            {(status === "cached" || status === "applied") && record.source_label && (
-              <Text type="secondary" style={{ fontSize: 12 }}>
-                {record.source_label}
-              </Text>
-            )}
-          </Space>
-        );
-      },
-    },
-    {
-      title: "操作",
-      width: 260,
-      render: (_, record) => {
-        const result = patternResults[record.key];
-        return (
-          <Space size={4} wrap>
-            <Tooltip
-              title={
-                !aiStatus
-                  ? "AI 状态加载中"
-                  : !aiStatus.configured
-                    ? aiStatus.message
-                    : "内置规则优先；只有手动点击才会调用 AI，只发送目录名和文件名"
-              }
-            >
-              <Button
-                size="small"
-                icon={<RobotOutlined />}
-                loading={patternBusy === record.key}
-                disabled={!aiStatus?.configured || Boolean(patternBusy)}
-                onClick={() => void analyzePattern(record)}
-              >
-                {patternBusy === record.key
-                  ? "正在分析…"
-                  : result
-                    ? "重新分析"
-                    : "AI 分析命名规律"}
-              </Button>
-            </Tooltip>
-            {result && (
-              <Button size="small" type="link" onClick={() => openPatternResult(record)}>
-                查看结果
-              </Button>
-            )}
-          </Space>
-        );
-      },
-    },
-  ];
 
   const columns: ColumnsType<MatchGroup> = [
     {
@@ -1600,7 +1046,7 @@ export default function MatchPage({
       ]}
       primaryAction={{
         label: "下一步",
-        hint: `${checkedWorks.length}/${groups.length}`,
+        hint: `${checkedWorks.length}/${visibleGroups.length}`,
         disabled: checkedWorks.length === 0 || carrying,
         loading: carrying,
         onClick: () => void carryNext(),
@@ -1681,38 +1127,11 @@ export default function MatchPage({
       )}
 
       {!scan.is_sample && (
-        <Card
-          id="sec-ai-pattern"
-          data-section
-          title={
-            <Space>
-              <RobotOutlined />
-              AI 分析命名规律（可选）
-            </Space>
-          }
-          extra={<Text type="secondary">内置规则优先，AI 只在手动分析时才用</Text>}
-        >
-          <Alert
-            type="info"
-            showIcon
-            style={{ marginBottom: 12 }}
-            message="内置规则优先：只有你手动点「分析」时，才会让 AI 试一次"
-            description="内置规则能识别的目录不需要用这里；内置规则解释不了时，再点「分析」让 AI 试着提一套分段规律。只把目录名和文件名发给 AI，不发视频内容；一次只分析一个子目录。分析通过 5 项自检后才会出现「应用」按钮，应用前还会再确认一次要改多少行。已经点过「不采用」的目录不会再主动提醒。"
-          />
-          <Table
-            rowKey="key"
-            size="small"
-            columns={patternColumns}
-            dataSource={patternDirs}
-            pagination={{
-              pageSize: 8,
-              showSizeChanger: false,
-              showTotal: (total) => `共 ${total} 个目录`,
-            }}
-            locale={{ emptyText: <Empty description="扫描结果里还没有视频目录" /> }}
-            scroll={{ x: 880 }}
-          />
-        </Card>
+        <PatternAnalysisSection
+          scan={scan}
+          aiStatus={aiStatus}
+          onApplied={refreshAfterIdentify}
+        />
       )}
 
       {!scan.is_sample &&
@@ -1812,15 +1231,19 @@ export default function MatchPage({
                 {item.decision?.action === "season" && (
                   <>
                     <InputNumber
+                      key={`col-season-${item.file_id}-${item.decision?.season ?? item.season}`}
                       size="small"
                       min={0}
                       max={99}
-                      value={item.decision?.season ?? item.season}
-                      onChange={(value) => {
-                        if (typeof value === "number") {
-                          void applyCollection(item, "season", value);
+                      defaultValue={item.decision?.season ?? item.season}
+                      onBlur={(event) => {
+                        const raw = Number((event.target as HTMLInputElement).value);
+                        const current = item.decision?.season ?? item.season;
+                        if (Number.isFinite(raw) && raw >= 0 && raw <= 99 && raw !== current) {
+                          void applyCollection(item, "season", Math.trunc(raw));
                         }
                       }}
+                      onPressEnter={(event) => (event.target as HTMLInputElement).blur()}
                     />
                     <Text type="secondary">季</Text>
                   </>
@@ -1939,150 +1362,13 @@ export default function MatchPage({
         </Space>
       </Modal>
 
-      <Modal
-        title={planCluster ? `分配季号「${planCluster.name}」` : "分配季号"}
-        open={Boolean(planCluster)}
-        width={780}
-        onCancel={() => setPlanCluster(null)}
-        footer={[
-          <Tooltip
-            key="ai"
-            title={
-              !aiStatus
-                ? "AI 状态加载中"
-                : !aiStatus.configured
-                  ? aiStatus.message
-                  : "只发送作品名、季名和集号给 AI，建议不会自动生效"
-            }
-          >
-            <Button
-              icon={<RobotOutlined />}
-              loading={planAiLoading}
-              disabled={!aiStatus?.configured}
-              onClick={() => void runPlanAi()}
-            >
-              用 AI 判断
-            </Button>
-          </Tooltip>,
-          <Button key="cancel" onClick={() => setPlanCluster(null)}>
-            取消
-          </Button>,
-          <Button
-            key="ok"
-            type="primary"
-            loading={planApplying}
-            onClick={() => void applySeasonPlan()}
-          >
-            确认分配
-          </Button>,
-        ]}
-      >
-        {planCluster && (
-          <Space direction="vertical" size={12} style={{ width: "100%" }}>
-            <Alert
-              type="info"
-              showIcon
-              message="先看目录名/文件名里的季号线索，有就直接采用"
-              description="没有明确线索的组不会按目录顺序硬排。可以点下方「用 AI 判断」拿建议，或直接手动选择；只有点「确认分配」后才会保存。"
-            />
-            <Text type="secondary" style={{ fontSize: 12 }}>
-              TMDB 季列表：
-              {planCluster.seasons.map((item) => `第 ${item.season_number} 季（${item.episode_count} 集）`).join("、")}
-            </Text>
-            {planCluster.manual.length > 0 && (
-              <Alert
-                type="warning"
-                showIcon
-                message={`有 ${planCluster.manual.length} 组已经手动设置过季号，不会被这次分配覆盖`}
-                description={planCluster.manual
-                  .map((item) => `${item.title}：${item.message}`)
-                  .join("；")}
-              />
-            )}
-            {planCluster.groups.map((group) => (
-              <Card key={group.group_id} size="small" styles={{ body: { padding: 12 } }}>
-                <Space direction="vertical" size={6} style={{ width: "100%" }}>
-                  <Space wrap size={6}>
-                    <Text strong>{group.title}</Text>
-                    {group.year != null && <Text type="secondary">({group.year})</Text>}
-                    <Tag>当前第 {group.manual ? group.season_choice ?? group.current_season : group.current_season} 季</Tag>
-                    {group.manual && <Tag color="blue">已手动设置，不覆盖</Tag>}
-                    {group.action === "assign" && group.proposed_season != null && (
-                      <Tag color="green">建议第 {group.proposed_season} 季</Tag>
-                    )}
-                    {group.action === "conflict" && <Tag color="red">季号撞车</Tag>}
-                    {group.action === "invalid_clue" && <Tag color="orange">线索对不上</Tag>}
-                  </Space>
-                  {group.reason && (
-                    <Text type="secondary" style={{ fontSize: 12 }}>
-                      {group.reason}
-                    </Text>
-                  )}
-                  {group.message && group.action !== "keep_manual" && (
-                    <Text type={group.action === "unresolved" ? "secondary" : "warning"} style={{ fontSize: 12 }}>
-                      {group.message}
-                    </Text>
-                  )}
-                  {!group.manual && (
-                    <Space wrap size={6}>
-                      <Text style={{ fontSize: 12 }}>这一组用：</Text>
-                      <Select
-                        size="small"
-                        style={{ width: 260 }}
-                        allowClear
-                        value={planChoices[group.group_id]}
-                        placeholder="保持不变"
-                        onChange={(value) => {
-                          setPlanChoices((prev) => ({ ...prev, [group.group_id]: value ?? undefined }));
-                          setPlanNotes((prev) => {
-                            const next = { ...prev };
-                            delete next[group.group_id];
-                            return next;
-                          });
-                        }}
-                        options={planCluster.seasons.map((item) => ({
-                          value: item.season_number,
-                          label: `第 ${item.season_number} 季${
-                            item.name ? ` · ${item.name}` : ""
-                          } · ${item.episode_count} 集`,
-                        }))}
-                      />
-                      {planNotes[group.group_id] && (
-                        <Text type="secondary" style={{ fontSize: 12 }}>
-                          {planNotes[group.group_id]}
-                        </Text>
-                      )}
-                    </Space>
-                  )}
-                </Space>
-              </Card>
-            ))}
-            {planCollisions.length > 0 ? (
-              <Alert
-                type="warning"
-                showIcon
-                message={`按当前选择，还有 ${planCollisions.length} 处会撞在一起`}
-                description={
-                  <div>
-                    {planCollisions.slice(0, 8).map((item) => (
-                      <div key={`${item.season}-${item.episode}`}>
-                        第 {item.season} 季第 {item.episode} 集：「{item.groups.join("」和「")}」
-                      </div>
-                    ))}
-                    {planCollisions.length > 8 && <div>……还有 {planCollisions.length - 8} 处</div>}
-                  </div>
-                }
-              />
-            ) : (
-              <Alert
-                type="success"
-                showIcon
-                message="按当前选择，各组季号不会撞在一起"
-              />
-            )}
-          </Space>
-        )}
-      </Modal>
+      <SeasonPlanModal
+        scanId={scan.scan_id}
+        cluster={planCluster}
+        aiStatus={aiStatus}
+        onClose={() => setPlanCluster(null)}
+        onApplied={handleSeasonPlanApplied}
+      />
 
       <Modal
         title={renameGroup ? `手动改名「${renameGroup.title}」` : "手动改名"}
@@ -2268,170 +1554,6 @@ export default function MatchPage({
             </div>
           )}
         </Space>
-      </Modal>
-
-      <Modal
-        title={
-          patternTarget
-            ? `命名规律分析结果 · ${patternTarget.group_name} / ${patternTarget.dir_rel || "（根目录）"}`
-            : "命名规律分析结果"
-        }
-        open={patternOpen && Boolean(patternResult) && Boolean(patternTarget)}
-        width={1080}
-        onCancel={() => setPatternOpen(false)}
-        footer={
-          patternResult ? (
-            <Space wrap>
-              {patternResult.status === "proposal" && patternResult.structure && (
-                <Button type="primary" loading={patternApplying} onClick={confirmApplyPattern}>
-                  应用这份规律
-                </Button>
-              )}
-              {patternResult.status !== "abandoned" && (
-                <Button
-                  loading={patternDecisionSaving === "adopted"}
-                  disabled={Boolean(patternDecisionSaving)}
-                  onClick={() => void decidePattern("adopted")}
-                >
-                  采用
-                </Button>
-              )}
-              <Button
-                danger
-                loading={patternDecisionSaving === "rejected"}
-                disabled={Boolean(patternDecisionSaving)}
-                onClick={() => void decidePattern("rejected")}
-              >
-                不采用
-              </Button>
-              <Button
-                loading={patternDecisionSaving === "later"}
-                disabled={Boolean(patternDecisionSaving)}
-                onClick={() => void decidePattern("later")}
-              >
-                稍后再说
-              </Button>
-              <Button onClick={() => setPatternOpen(false)}>关闭</Button>
-            </Space>
-          ) : null
-        }
-      >
-        {patternResult && (
-          <Space direction="vertical" size={14} style={{ width: "100%" }}>
-            <Alert
-              type={
-                patternResult.status === "proposal"
-                  ? "success"
-                  : patternResult.status === "candidate_only"
-                    ? "warning"
-                    : "error"
-              }
-              showIcon
-              message={
-                patternResult.status === "proposal"
-                  ? "结论：可以应用"
-                  : patternResult.status === "candidate_only"
-                    ? "结论：只能当候选"
-                    : "结论：已放弃"
-              }
-              description={
-                <div>
-                  <div>{patternResult.message}</div>
-                  {patternResult.status === "candidate_only" && (
-                    <div style={{ marginTop: 6 }}>
-                      和内置识别有冲突时按内置优先处理，不会自动写入；请对比下面的两边依据后再决定。
-                    </div>
-                  )}
-                  {patternResult.status === "abandoned" && (
-                    <div style={{ marginTop: 6 }}>
-                      缓存没有写入，识别字段也没有改动，这个目录继续按内置规则处理。
-                    </div>
-                  )}
-                </div>
-              }
-            />
-
-            <div>
-              <Space wrap size={8}>
-                <Text strong>自检结果</Text>
-                {patternResult.attempts ? (
-                  <Text type="secondary" style={{ fontSize: 12 }}>
-                    共问了 AI {patternResult.attempts} 次
-                  </Text>
-                ) : null}
-                <Text type="secondary" style={{ fontSize: 12 }}>
-                  目标目录共 {patternResult.target_count} 个视频
-                </Text>
-              </Space>
-              {patternResult.checks.length > 0 ? (
-                <Table
-                  style={{ marginTop: 8 }}
-                  rowKey="key"
-                  size="small"
-                  pagination={false}
-                  columns={patternCheckColumns}
-                  dataSource={patternResult.checks}
-                />
-              ) : (
-                <Text type="secondary" style={{ display: "block", marginTop: 6 }}>
-                  这次没有产生自检结果。
-                </Text>
-              )}
-            </div>
-
-            {patternResult.conflicts && Object.keys(patternResult.conflicts).length > 0 && (
-              <div>
-                <Text strong>与内置识别的冲突（内置优先，不会自动写入）</Text>
-                <div style={{ marginTop: 8 }}>
-                  {Object.entries(patternResult.conflicts).map(([filename, fields]) => (
-                    <div key={filename} style={{ fontSize: 12, marginBottom: 6 }}>
-                      <Text style={{ fontSize: 12 }}>{filename}</Text>
-                      {Object.entries(fields).map(([key, value]) => (
-                        <Tag key={key} color="orange" style={{ marginLeft: 6 }}>
-                          {PATTERN_FIELD_LABELS[key] ?? key}：内置 {String(value.builtin ?? "空")} /
-                          AI {String(value.ai ?? "空")}
-                        </Tag>
-                      ))}
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
-
-            <div>
-              <Space wrap size={8}>
-                <Text strong>样例预览</Text>
-                <Text type="secondary" style={{ fontSize: 12 }}>
-                  前 3 条 + 后 3 条真实结果；只预览，不会改文件名
-                </Text>
-              </Space>
-              {patternResult.sample.length > 0 ? (
-                <Table
-                  style={{ marginTop: 8 }}
-                  rowKey={(record) => record.file_id}
-                  size="small"
-                  pagination={false}
-                  columns={patternSampleColumns}
-                  dataSource={patternResult.sample}
-                  scroll={{ x: 1120 }}
-                />
-              ) : (
-                <Text type="secondary" style={{ display: "block", marginTop: 6 }}>
-                  这次没有可展示的样例。
-                </Text>
-              )}
-            </div>
-
-            {patternResult.mismatched.length > 0 && (
-              <Alert
-                type="warning"
-                showIcon
-                message={`对不上的文件（${patternResult.mismatched.length} 个）`}
-                description={patternResult.mismatched.slice(0, 8).join("、")}
-              />
-            )}
-          </Space>
-        )}
       </Modal>
     </Space>
     </PageSections>

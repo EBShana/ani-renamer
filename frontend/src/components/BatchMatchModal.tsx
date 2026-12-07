@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Alert,
   Button,
@@ -72,8 +72,12 @@ export default function BatchMatchModal({
   const [groupCandidates, setGroupCandidates] = useState<Record<string, MatchCandidate[]>>({});
   const [groupSearching, setGroupSearching] = useState("");
 
+  const prevOpenRef = useRef(false);
+
   useEffect(() => {
-    if (!open) return;
+    const opening = open && !prevOpenRef.current;
+    prevOpenRef.current = open;
+    if (!opening) return;
     setMode("manual");
     setQuery(targets.length === 1 ? targets[0].title : "");
     setSource("tmdb");

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import json
 import os
 import threading
@@ -26,7 +27,18 @@ CONFIG_VERSION = 4
 OLD_SPECIAL_DIR_DEFAULT = "SPs,Specials,特典,映像特典,CDs,Scans,Bonus,Extras,Menu,PV,CM,Preview,Trailer"
 NEW_SPECIAL_DIR_DEFAULT = DEFAULT_SPECIAL_DIR_NAMES
 
-_lock = threading.Lock()
+_lock = threading.RLock()
+_raw_cache: tuple[str, int, int, int, dict[str, Any]] | None = None
+
+
+def _write_config_atomic(data: dict[str, Any]) -> None:
+    """原子写入 settings.json，避免并发读取时读到半截 JSON 导致回退默认或短暂绕过鉴权。"""
+    global _raw_cache
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    temp = CONFIG_FILE.with_suffix(CONFIG_FILE.suffix + ".tmp")
+    temp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(temp, CONFIG_FILE)
+    _raw_cache = None
 
 
 @dataclass(frozen=True)
@@ -496,21 +508,17 @@ def repair_mojibake(value: Any) -> tuple[str, bool]:
 def load_settings() -> dict[str, Any]:
     values = _defaults()
     stored_version = 0
-    if CONFIG_FILE.exists():
+    raw = _read_raw_config()
+    if raw:
         try:
-            raw = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
-            if isinstance(raw, dict):
-                try:
-                    stored_version = int(raw.get("version") or 0)
-                except (TypeError, ValueError):
-                    stored_version = 0
-            stored = raw.get("values") if isinstance(raw, dict) else None
-            if isinstance(stored, dict):
-                for key, value in stored.items():
-                    if key in values:
-                        values[key] = value
-        except (json.JSONDecodeError, OSError):
-            pass
+            stored_version = int(raw.get("version") or 0)
+        except (TypeError, ValueError):
+            stored_version = 0
+        stored = raw.get("values")
+        if isinstance(stored, dict):
+            for key, value in stored.items():
+                if key in values:
+                    values[key] = value
     # 历史配置里可能把中文目录名写成了双重编码；运行期先用修好的值，界面上再提示写回。
     for key in DIR_NAME_KEYS:
         fixed, changed = repair_mojibake(values.get(key))
@@ -542,11 +550,7 @@ def repair_settings_file() -> list[dict[str, Any]]:
             notices.append({"key": key, "before": before, "after": fixed})
         if notices:
             raw["values"] = stored
-            CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-            CONFIG_FILE.write_text(
-                json.dumps(raw, ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
+            _write_config_atomic(raw)
         return notices
 
 
@@ -747,13 +751,24 @@ def _coerce_strict(spec: SettingSpec, value: Any) -> Any:
 
 
 def _read_raw_config() -> dict[str, Any]:
-    if not CONFIG_FILE.exists():
-        return {}
-    try:
-        raw = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError):
-        return {}
-    return raw if isinstance(raw, dict) else {}
+    global _raw_cache
+    with _lock:
+        try:
+            st = CONFIG_FILE.stat()
+        except OSError:
+            _raw_cache = None
+            return {}
+        key = (str(CONFIG_FILE), st.st_ino, st.st_mtime_ns, st.st_size)
+        if _raw_cache is not None and _raw_cache[:4] == key:
+            return copy.deepcopy(_raw_cache[4])
+        try:
+            raw = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError):
+            return {}
+        if not isinstance(raw, dict):
+            return {}
+        _raw_cache = (*key, raw)
+        return copy.deepcopy(raw)
 
 
 def save_settings(values: dict[str, Any]) -> dict[str, Any]:
@@ -769,14 +784,9 @@ def save_settings(values: dict[str, Any]) -> dict[str, Any]:
         # 用户自己调过的批大小 / 间隔不会被覆盖。
         if current.get("execution.network_drive_mode") and not was_network_mode:
             current.update(NETWORK_DRIVE_DEFAULTS)
-        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-        # 保留 auth 等非设置字段（例如访问密码哈希），避免保存设置时被覆盖
         raw = _read_raw_config()
         payload = {**raw, "version": CONFIG_VERSION, "values": current}
-        CONFIG_FILE.write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        _write_config_atomic(payload)
     return current
 
 
@@ -799,10 +809,7 @@ def write_auth_hash(password_hash: str | None) -> None:
         else:
             raw.pop("auth", None)
         raw.setdefault("version", CONFIG_VERSION)
-        CONFIG_FILE.write_text(
-            json.dumps(raw, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        _write_config_atomic(raw)
 
 
 def get_media_root() -> Path:

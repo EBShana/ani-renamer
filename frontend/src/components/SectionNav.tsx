@@ -28,21 +28,28 @@ export function SectionNav({ items, primaryAction }: Props) {
   const signature = items.map((item) => item.id).join(",");
 
   useEffect(() => {
+    let rafId = 0;
     const pick = () => {
+      rafId = 0;
       let current = items[0]?.id ?? "";
       for (const item of items) {
         const node = document.getElementById(item.id);
         if (!node) continue;
         if (node.getBoundingClientRect().top <= 160) current = item.id;
       }
-      setActive(current);
+      setActive((prev) => (prev === current ? prev : current));
+    };
+    const onScroll = () => {
+      if (rafId) return;
+      rafId = window.requestAnimationFrame(pick);
     };
     pick();
-    window.addEventListener("scroll", pick, { passive: true });
-    window.addEventListener("resize", pick);
+    window.addEventListener("scroll", onScroll, { passive: true });
+    window.addEventListener("resize", onScroll);
     return () => {
-      window.removeEventListener("scroll", pick);
-      window.removeEventListener("resize", pick);
+      if (rafId) window.cancelAnimationFrame(rafId);
+      window.removeEventListener("scroll", onScroll);
+      window.removeEventListener("resize", onScroll);
     };
   }, [signature]);
 

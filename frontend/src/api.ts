@@ -59,9 +59,10 @@ import type {
 } from "./types";
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const { headers, ...rest } = init ?? {};
   const response = await fetch(`/api${path}`, {
-    headers: { "Content-Type": "application/json" },
-    ...init,
+    ...rest,
+    headers: { "Content-Type": "application/json", ...(headers ?? {}) },
   });
   if (!response.ok) {
     let detail = `${response.status} ${response.statusText}`;

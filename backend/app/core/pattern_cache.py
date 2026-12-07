@@ -102,6 +102,7 @@ def auto_apply(
     dir_rel: str,
     preset: dict | None,
     settings: dict,
+    entries: list[dict] | None = None,
 ) -> dict:
     """尝试按缓存自动套用命名规律；返回结果里一定带中文说明。"""
     rows = target_rows(scan, group_id, dir_rel)
@@ -118,8 +119,9 @@ def auto_apply(
         logger.info("规律缓存：%s/%s 自动套用已关闭，未套用", group_id, dir_rel)
         return result
 
-    entries = [item for item in list_pattern_entries() if item.get("enabled", True)]
-    if not entries:
+    raw_entries = list_pattern_entries() if entries is None else entries
+    active_entries = [item for item in raw_entries if item.get("enabled", True)]
+    if not active_entries:
         result["reason"] = "缓存里还没有可用的命名规律"
         return result
 
@@ -130,7 +132,7 @@ def auto_apply(
             _rel_dir(row),
             str(row.get("filename") or ""),
         )
-    by_code = {str(item.get("fingerprint") or ""): item for item in entries}
+    by_code = {str(item.get("fingerprint") or ""): item for item in active_entries}
     missing = [
         str(row.get("filename") or "")
         for row in rows
@@ -247,7 +249,8 @@ def auto_apply_scan(scan: dict, preset: dict | None, settings: dict) -> list[dic
     """
     if not _auto_enabled(settings):
         return []
-    if not list_pattern_entries():
+    entries = list_pattern_entries()
+    if not entries:
         return []
 
     seen: set[tuple[str, str]] = set()
@@ -259,5 +262,5 @@ def auto_apply_scan(scan: dict, preset: dict | None, settings: dict) -> list[dic
         if key in seen:
             continue
         seen.add(key)
-        results.append(auto_apply(scan, key[0], key[1], preset, settings))
+        results.append(auto_apply(scan, key[0], key[1], preset, settings, entries=entries))
     return results

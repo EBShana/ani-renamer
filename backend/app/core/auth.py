@@ -143,6 +143,14 @@ def register_failure(ip: str) -> int:
     key = _client_key(ip)
     now = time.time()
     with _fail_lock:
+        if len(_failures) > 256:
+            expired = [
+                k
+                for k, v in _failures.items()
+                if v.get("locked_until", 0) <= now and v.get("fails", 0) == 0
+            ]
+            for k in expired:
+                _failures.pop(k, None)
         state = _failures.setdefault(key, {"fails": 0, "locked_until": 0})
         if state.get("locked_until", 0) > now:
             return 0

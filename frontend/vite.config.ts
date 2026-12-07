@@ -15,5 +15,20 @@ export default defineConfig({
   build: {
     outDir: "../backend/app/static",
     emptyOutDir: true,
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (!id.includes("node_modules")) return;
+          if (
+            id.includes("/react/") ||
+            id.includes("/react-dom/") ||
+            id.includes("/scheduler/")
+          ) {
+            return "react-vendor";
+          }
+          return "vendor";
+        },
+      },
+    },
   },
 });

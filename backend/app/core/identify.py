@@ -496,13 +496,14 @@ def build_overview(scan: dict) -> dict:
         )
 
     # 只有 2 个以上文件的疑似作品才单独列出，单个的归到「单个未归属文件」
+    videos_by_id = {item.get("id"): item for item in videos}
     suspected_list: list[dict] = []
     for entry in suspected.values():
         if entry["count"] >= 2:
             entry.pop("confidence", None)
             suspected_list.append(entry)
         else:
-            row = next((item for item in videos if item.get("id") == entry["file_ids"][0]), None)
+            row = videos_by_id.get(entry["file_ids"][0])
             if row is not None:
                 unassigned.append(
                     {
@@ -644,9 +645,9 @@ def special_suggestions(
     min_length: int = 2,
 ) -> list[dict]:
     """为扫描时跳过的特典目录给出作品候选；只推荐，不自动套用。"""
-    works: dict[str, dict] = {}
-    # 目录结构索引：某个上级目录（含更上层）下出现过哪些作品。
-    subtree_works: dict[str, dict[str, dict]] = {}
+    works_by_group: dict[str, dict[str, dict]] = {}
+    # 目录结构索引：同一目录组下，某个上级目录（含更上层）下出现过哪些作品。
+    subtree_works: dict[tuple[str, str], dict[str, dict]] = {}
     for row in scan.get("files") or []:
         if row.get("category") != "video":
             continue
@@ -655,7 +656,8 @@ def special_suggestions(
         title = str(ident.get("title") or "").strip()
         if not work_id or not title:
             continue
-        work = works.setdefault(
+        row_gid = str(row.get("group_id") or "")
+        work = works_by_group.setdefault(row_gid, {}).setdefault(
             work_id,
             {
                 "work_id": work_id,
@@ -664,8 +666,10 @@ def special_suggestions(
             },
         )
         parts = [part for part in str(row.get("rel_path") or "").split("/")[:-1] if part]
-        for depth in range(len(parts)):
-            subtree_works.setdefault("/".join(parts[:depth]), {}).setdefault(work_id, work)
+        for depth in range(len(parts) + 1):
+            subtree_works.setdefault((row_gid, "/".join(parts[:depth])), {}).setdefault(
+                work_id, work
+            )
 
     alias_titles = {
         (_norm(str(item.get("title") or "")), item.get("year")): str(item.get("alias") or "")
@@ -685,7 +689,8 @@ def special_suggestions(
         folder_key = f"{gid}:{rel}"
         names = [part for part in rel.split("/") if part]
         candidates: list[dict] = []
-        for work in works.values():
+        group_works = works_by_group.get(gid) or {}
+        for work in group_works.values():
             best_score = 0
             best_reason = ""
             for name in names:
@@ -711,7 +716,7 @@ def special_suggestions(
                 )
         # 目录结构兜底：特典目录所在的上级目录里如果只有一个作品，结构上只能是它
         parent = "/".join(names[:-1])
-        siblings = subtree_works.get(parent) or {}
+        siblings = subtree_works.get((gid, parent)) or {}
         if len(siblings) == 1:
             only = next(iter(siblings.values()))
             if not any(entry["work_id"] == only["work_id"] for entry in candidates):

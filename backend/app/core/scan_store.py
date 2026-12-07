@@ -82,7 +82,11 @@ def list_scans(limit: int = 20) -> list[dict]:
     return list_scan_records(limit)
 
 
-def apply_field_updates(scan_id: str, updates: dict[str, dict]) -> int:
+def apply_field_updates(
+    scan_id: str,
+    updates: dict[str, dict],
+    persist: bool = True,
+) -> int:
     """把匹配结果写回扫描缓存，供后续预览与重命名使用。"""
     with _LOCK:
         payload = _SESSIONS.get(scan_id)
@@ -97,7 +101,7 @@ def apply_field_updates(scan_id: str, updates: dict[str, dict]) -> int:
             continue
         row.setdefault("fields", {}).update(patch)
         count += 1
-    if count:
+    if count and persist:
         save_scan(payload)
     return count
 

@@ -161,7 +161,7 @@ def auto_execute(run_id: str, payload: AutoExecuteRequest) -> dict:
     payload.scan_id = scan_id
     try:
         result = execute(payload)
-    except HTTPException:
+    except Exception:
         restore_auto_authorization(str(authorization["id"]))
         raise
     operation_id = str((result or {}).get("operation_id") or "")

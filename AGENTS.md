@@ -126,7 +126,17 @@ anime-renamer/
 │   └── app/
 │       ├── main.py             # FastAPI 入口：注册路由、托管 SPA
 │       ├── config.py           # 环境变量、设置项定义（单一来源）、预设选项映射
-│       ├── store.py            # presets.json / groups.json / rules.json 读写；SQLite 执行历史与扫描会话
+│       ├── store/              # 持久化包（__init__.py 统一出口，兼容旧 import）：
+│       │   ├── db.py           # SQLite 连接管理、表结构与 JSON 原子读写
+│       │   ├── presets.py      # 命名预设 / 工作流预设 CRUD、迁移与导入导出
+│       │   ├── rules.py        # rules.json 读写与内置规则补齐
+│       │   ├── groups.py       # groups.json 目录组读写与边界校验
+│       │   ├── memory.py       # assignments / special_memory / aliases 读写
+│       │   ├── patterns.py     # pattern_cache / pattern_decisions 读写
+│       │   ├── operations.py   # SQLite 执行历史与明细
+│       │   ├── runs.py         # 运行记录、事件、待人工清单、决策与自动授权
+│       │   ├── scans_auth.py   # 登录会话与扫描会话持久化
+│       │   └── migrations.py   # 数据库初始化与历史迁移
 │       ├── scanner_helpers.py  # is_under 等路径小工具
 │       ├── api/
 │       │   ├── routes_meta.py     # /api/health /fields /config /rules /browse
@@ -151,7 +161,11 @@ anime-renamer/
 │           ├── fields.py       # 模板变量注册表（前端变量面板由它驱动）
 │           ├── template.py     # 模板渲染、空值折叠、非法字符净化、校验
 │           ├── scan_store.py   # 扫描会话：内存缓存 + SQLite 持久化（重启可恢复）+ 勾选状态
-│           ├── preview.py      # 预览构建（预览与执行共用的唯一计算入口）
+│           ├── preview.py      # 预览构建主流程（预览与执行共用的唯一计算入口）
+│           ├── preview_helpers.py # 预览共用路径、目录组、季号与单次存在性缓存
+│           ├── preview_builders.py # 视频/特典/字幕/合集单行生成与特典撞名编号
+│           ├── preview_folders.py # 作品目录推断与素材文件夹撞名处理
+│           ├── preview_checks.py # 重复集、目标路径冲突与质量提醒
 │           ├── executor.py     # 真实移动/改名、冲突策略、空目录清理
 │           ├── operations.py   # 后台执行任务：分批、进度、暂停/取消、续跑
 │           ├── matcher.py      # 作品分组、候选打分、auto_pick 自动判定
@@ -168,6 +182,7 @@ anime-renamer/
         ├── api.ts              # 所有后端请求封装
         ├── listFilters.tsx     # 三页共用的搜索 / 筛选条与状态判定
         ├── types.ts            # 与后端 JSON 对应的类型定义
+        ├── components/         # 可复用与拆分子组件（RunStatusBar、PresetBar、BatchMatchModal、scan/*、match/*、template/*）
         └── pages/
             ├── ScanPage.tsx      # 扫描：目录组管理、扫描结果表、预设选择
             ├── MatchPage.tsx     # 匹配：作品列表、自动匹配、未归属区
@@ -1535,8 +1550,9 @@ A/B 对比文件夹 1～5（v6 vs 去掉 `[v{version}]`）只有这 3 行不同�
 2. **文件夹 4 的特典没有被新编号规则覆盖**：该目录走的是「特典目录整目录保留」策略
    （`execution.special_video_policy=root`），`renumber_specials` 对这类行沿用旧编号，
    以保证与既有输出 0 差异。只有改成进入 Season 00 时才会启用新编号。
-3. **`preview.py` 需要拆分**：目前预览、共享计算、字幕配对、质量提示都在一个文件里（约 900 行），
-   改动风险偏高；拆分要先冻结当前输出做逐行对比。
+3. **`preview.py` 已拆分完成**：已按职责拆为 `preview.py`（主流程）、`preview_helpers.py`、
+   `preview_builders.py`、`preview_folders.py`、`preview_checks.py`，并加入单次存在性缓存；
+   对外导出接口零变化，291 项离线回归全量通过。
 4. **字幕组规则是启发式**：只处理“开头整段短括号 + 机构词”的形态；
    `XX字幕组 作品名` 这种括号外写法不会自动削，只在预览里提示。
    误削作品名的风险高于漏削，所以保持保守。

@@ -290,7 +290,13 @@ def chinese_to_int(text: str) -> int | None:
 def match_rules(text: str, scope: str, rules: list[Rule]) -> dict[str, str]:
     """按优先级合并匹配结果，同一字段取优先级最高（数值最小）的规则。"""
     result: dict[str, str] = {}
-    for rule in sorted(rules, key=lambda item: item.priority):
+    ordered = (
+        rules
+        if len(rules) < 2
+        or all(rules[i].priority <= rules[i + 1].priority for i in range(len(rules) - 1))
+        else sorted(rules, key=lambda item: item.priority)
+    )
+    for rule in ordered:
         if not rule.enabled or rule.scope != scope:
             continue
         match = rule.pattern.search(text)

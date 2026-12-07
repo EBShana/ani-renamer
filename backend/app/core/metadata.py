@@ -74,6 +74,7 @@ def _get_json(url: str, params: dict[str, str] | None = None, headers: dict[str,
         headers={"Accept": "application/json", "User-Agent": USER_AGENT, **(headers or {})},
     )
     proxy = _current_proxy()
+    api_key = str((params or {}).get("api_key") or "")
     try:
         opener = _build_opener(proxy)
         with opener.open(request, timeout=TIMEOUT) as response:
@@ -93,12 +94,12 @@ def _get_json(url: str, params: dict[str, str] | None = None, headers: dict[str,
             raise MetadataError("请求过于频繁，请稍后再试") from exc
         raise MetadataError(f"元数据源返回错误（HTTP {exc.code}）") from exc
     except urllib.error.URLError as exc:
-        reason = _redact(str(exc.reason), proxy, "")
+        reason = _redact(str(exc.reason), proxy, api_key)
         raise MetadataError(f"无法连接元数据源，请检查网络或代理设置（{reason}）") from exc
     except TimeoutError as exc:
         raise MetadataError("元数据源响应超时，请稍后重试") from exc
     except (ValueError, OSError) as exc:
-        raise MetadataError(f"读取元数据失败：{_redact(str(exc), proxy, '')}") from exc
+        raise MetadataError(f"读取元数据失败：{_redact(str(exc), proxy, api_key)}") from exc
 
 
 def _network_hint(reason: str) -> str:

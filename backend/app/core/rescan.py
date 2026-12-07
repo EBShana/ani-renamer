@@ -66,6 +66,18 @@ def light_recheck(
             row["check"] = {"state": "missing"}
             stats["missing"] += 1
 
+    files_by_id = {str(item.get("id") or ""): item for item in files}
+    op_items = (operation or {}).get("items") or []
+
+    def _under_folder(raw_path: str, folder_path: Path) -> bool:
+        if not raw_path:
+            return False
+        try:
+            Path(raw_path).relative_to(folder_path)
+            return True
+        except ValueError:
+            return False
+
     entries_done = 0
     entries_problem = 0
     for entry in get_entries(scan):
@@ -79,12 +91,16 @@ def light_recheck(
             base = sources.get(gid)
             folder = Path(base) / rel if base and rel else None
             exists = bool(folder and folder.exists())
-            folder_items = [
-                item
-                for item in (operation or {}).get("items") or []
-                if str(item.get("group_id") or "") == gid
-                and str(item.get("original_path") or "").startswith(str(folder))
-            ]
+            folder_items = (
+                [
+                    item
+                    for item in op_items
+                    if str(item.get("group_id") or "") == gid
+                    and _under_folder(str(item.get("original_path") or ""), folder)
+                ]
+                if folder is not None
+                else []
+            )
             all_moved = bool(folder_items) and all(_is_moved(item) for item in folder_items)
             if not exists and all_moved:
                 entry["stage"] = "done"
@@ -100,9 +116,7 @@ def light_recheck(
 
         states = []
         for file_id in entry.get("file_ids") or []:
-            row = next(
-                (item for item in files if str(item.get("id") or "") == str(file_id)), None
-            )
+            row = files_by_id.get(str(file_id))
             if row is not None:
                 states.append(str((row.get("check") or {}).get("state") or ""))
         if not states:

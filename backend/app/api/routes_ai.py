@@ -216,17 +216,16 @@ def ai_identify_apply(payload: ApplyRequest) -> dict:
             if kind == "special":
                 row["season"] = 0
                 fields["season"] = 0
+                if item.episode is not None:
+                    row["special_no"] = item.episode
+                    fields["special_no"] = item.episode
             elif kind in ("episode", "movie"):
                 if item.season is not None:
                     row["season"] = item.season
                     fields["season"] = item.season
-                if item.episode is not None:
-                    if kind == "episode":
-                        row["episode"] = item.episode
-                        fields["episode"] = item.episode
-                    elif kind == "special":
-                        row["special_no"] = item.episode
-                        fields["special_no"] = item.episode
+                if item.episode is not None and kind == "episode":
+                    row["episode"] = item.episode
+                    fields["episode"] = item.episode
 
         segment = (item.segment or "").strip()
         if not segment and matched:
@@ -237,6 +236,7 @@ def ai_identify_apply(payload: ApplyRequest) -> dict:
             remembered += 1
 
     refresh_queue(scan)
+    save_scan(scan)
     return {
         "applied": applied,
         "remembered": remembered,

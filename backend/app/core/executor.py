@@ -646,7 +646,21 @@ def undo_items(
         group = _group_for(item, group_map, target, media_root)
         group_source = group["source"]
         group_target = group["target"]
-        if not is_within(target, group_target) or not is_within(original, group_source):
+        target_root_r = group.get("target_r") or _resolved(group_target)
+        source_root_r = group.get("source_r") or _resolved(group_source)
+        target_r = None if group.get("target_plain") else _resolved(target)
+        original_r = None if group.get("source_plain") else _resolved(original)
+        target_inside = (
+            _text_within(target, group_target)
+            if target_r is None
+            else _within(target_r, target_root_r)
+        )
+        original_inside = (
+            _text_within(original, group_source)
+            if original_r is None
+            else _within(original_r, source_root_r)
+        )
+        if not target_inside or not original_inside:
             results.append(
                 {
                     "file_id": item.get("file_id"),
@@ -659,7 +673,13 @@ def undo_items(
             )
             continue
         status, final_target, message = move_one(
-            target, original, "skip", group_target, group_source, index=index
+            target,
+            original,
+            "skip",
+            group_target,
+            group_source,
+            index=index,
+            resolved=(target_r, original_r, target_root_r, source_root_r),
         )
         results.append(
             {

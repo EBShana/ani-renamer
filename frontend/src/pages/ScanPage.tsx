@@ -11,7 +11,6 @@ import {
   Input,
   List,
   Modal,
-  Popconfirm,
   Row,
   Select,
   Space,
@@ -22,17 +21,16 @@ import {
   message,
 } from "antd";
 import {
-  DeleteOutlined,
-  EditOutlined,
-  FolderOpenOutlined,
   LinkOutlined,
   PlayCircleOutlined,
-  PlusOutlined,
   RobotOutlined,
 } from "@ant-design/icons";
 import type { ColumnsType } from "antd/es/table";
 import { api } from "../api";
 import BatchMatchModal from "../components/BatchMatchModal";
+import AiIdentifyModal from "../components/scan/AiIdentifyModal";
+import DirectoryGroupsCard from "../components/scan/DirectoryGroupsCard";
+import ScanHistoryModal from "../components/scan/ScanHistoryModal";
 import type {
   AiIdentifySuggestion,
   AiMatchSuggestion,
@@ -48,7 +46,6 @@ import type {
   QueueView,
   RescanCheck,
   ScanPayload,
-  ScanRecord,
   WorkflowPreset,
 } from "../types";
 import { CATEGORY_LABELS } from "../types";
@@ -93,18 +90,6 @@ interface Props {
   onSettingsChanged: () => void;
 }
 
-function formatSize(bytes: number): string {
-  if (!bytes) return "-";
-  const units = ["B", "KB", "MB", "GB"];
-  let value = bytes;
-  let index = 0;
-  while (value > 1024 && index < units.length - 1) {
-    value /= 1024;
-    index += 1;
-  }
-  return `${value.toFixed(1)} ${units[index]}`;
-}
-
 export default function ScanPage({
   scan,
   queue,
@@ -131,19 +116,6 @@ export default function ScanPage({
   const [scanning, setScanning] = useState(false);
   const [filters, setFilters] = useState<ListFilterValue>(EMPTY_FILTER);
   const [historyOpen, setHistoryOpen] = useState(false);
-  const [history, setHistory] = useState<ScanRecord[]>([]);
-  const [historyLoading, setHistoryLoading] = useState(false);
-  const [browseOpen, setBrowseOpen] = useState(false);
-  const [browseTarget, setBrowseTarget] = useState<"source" | "target" | null>(null);
-  const [browse, setBrowse] = useState<{
-    path: string;
-    parent: string | null;
-    entries: { name: string; path: string }[];
-    error?: string;
-  } | null>(null);
-  const [groupOpen, setGroupOpen] = useState(false);
-  const [editing, setEditing] = useState<DirectoryGroup | null>(null);
-  const [form, setForm] = useState({ name: "", source: "", target: "" });
   const [groupsLocked, setGroupsLocked] = useState(false);
   const [checking, setChecking] = useState(false);
   const [fullRescanning, setFullRescanning] = useState(false);
@@ -151,10 +123,7 @@ export default function ScanPage({
   const [aiStatus, setAiStatus] = useState<AiStatus | null>(null);
   const [aiOpen, setAiOpen] = useState(false);
   const [aiLoading, setAiLoading] = useState(false);
-  const [aiApplying, setAiApplying] = useState(false);
   const [aiSuggestions, setAiSuggestions] = useState<AiIdentifySuggestion[]>([]);
-  const [aiChecked, setAiChecked] = useState<string[]>([]);
-  const [aiRemember, setAiRemember] = useState(true);
   const [aiNote, setAiNote] = useState("");
   // 扫描结果分组：默认按匹配到的作品，也可以按文件所在目录
   const [groupBy, setGroupBy] = useState<"work" | "directory">("work");
@@ -203,18 +172,6 @@ export default function ScanPage({
     api.aiStatus().then(setAiStatus).catch(() => setAiStatus(null));
   }, []);
 
-  const openBrowse = async (path?: string, target: "source" | "target" = "source") => {
-    setBrowseTarget(target);
-    try {
-      const result = await api.browse(path);
-      setBrowse(result);
-      setBrowseOpen(true);
-      if (result.error) message.warning(result.error);
-    } catch (error) {
-      message.error((error as Error).message);
-    }
-  };
-
   const runScan = async () => {
     if (!selected.length) {
       message.warning("请先勾选至少一个目录组");
@@ -249,7 +206,6 @@ export default function ScanPage({
       setLastCheck(result.check);
       const fresh = await api.getScan(scan.scan_id);
       onScan(fresh);
-      await reloadQueue();
       message.success(
         `核对完成：还在 ${result.check.ok} 个，已移动 ${result.check.moved} 个，缺失 ${result.check.missing} 个`,
       );
@@ -269,53 +225,11 @@ export default function ScanPage({
       setLastCheck(null);
       setChecked([]);
       onScan(result);
-      await reloadQueue();
       message.success(`完整重扫完成：${result.stats.total} 个文件，清单已回到扫描页`);
     } catch (error) {
       message.error(`完整重扫失败：${(error as Error).message}`);
     } finally {
       setFullRescanning(false);
-    }
-  };
-
-  const openHistory = async () => {
-    setHistoryOpen(true);
-    setHistoryLoading(true);
-    try {
-      const result = await api.scans();
-      setHistory(result.scans);
-    } catch (error) {
-      message.error(`读取历史扫描失败：${(error as Error).message}`);
-    } finally {
-      setHistoryLoading(false);
-    }
-  };
-
-  const restoreHistory = async (record: ScanRecord) => {
-    try {
-      const payload = await api.getScan(record.scan_id);
-      setChecked([]);
-      setFilters(EMPTY_FILTER);
-      onScan(payload);
-      await reloadQueue();
-      setHistoryOpen(false);
-      message.success(
-        payload.restored
-          ? "已恢复上次的扫描结果，可能已经过时，建议先点「核对当前清单」"
-          : "已恢复扫描结果",
-      );
-    } catch (error) {
-      message.error(`恢复失败：${(error as Error).message}`);
-    }
-  };
-
-  const removeHistory = async (record: ScanRecord) => {
-    try {
-      await api.deleteScan(record.scan_id);
-      setHistory((prev) => prev.filter((item) => item.scan_id !== record.scan_id));
-      message.success("已删除这条扫描记录");
-    } catch (error) {
-      message.error(`删除失败：${(error as Error).message}`);
     }
   };
 
@@ -328,7 +242,6 @@ export default function ScanPage({
         limit: aiStatus?.batch_limit,
       });
       setAiSuggestions(result.suggestions);
-      setAiChecked(result.suggestions.map((item) => item.file_id));
       setAiNote(result.message);
       setAiOpen(true);
       if (!result.suggestions.length) {
@@ -341,41 +254,10 @@ export default function ScanPage({
     }
   };
 
-  const applyAiIdentify = async () => {
+  const handleAiIdentifyApplied = async () => {
     if (!scan) return;
-    const picked = aiSuggestions.filter((item) => aiChecked.includes(item.file_id));
-    if (!picked.length) {
-      message.warning("请先勾选要确认的建议");
-      return;
-    }
-    setAiApplying(true);
-    try {
-      const result = await api.aiIdentifyApply({
-        scan_id: scan.scan_id,
-        remember_alias: aiRemember,
-        items: picked.map((item) => ({
-          file_ids: [item.file_id],
-          title: item.title,
-          year: item.year,
-          season: item.season,
-          episode: item.episode,
-          kind: item.kind,
-          segment: item.segment,
-          remember_alias: aiRemember,
-        })),
-      });
-      message.success(
-        `已确认 ${result.applied} 个文件${result.remembered ? `，记住了 ${result.remembered} 个写法` : ""}`,
-      );
-      setAiOpen(false);
-      const fresh = await api.getScan(scan.scan_id);
-      onScan(fresh);
-      await reloadQueue();
-    } catch (error) {
-      message.error(`确认 AI 建议失败：${(error as Error).message}`);
-    } finally {
-      setAiApplying(false);
-    }
+    const fresh = await api.getScan(scan.scan_id);
+    onScan(fresh);
   };
 
   const openManualMatch = (entry: QueueEntry) => {
@@ -566,45 +448,6 @@ export default function ScanPage({
     }
   };
 
-  const openGroup = (group?: DirectoryGroup) => {
-    setEditing(group ?? null);
-    setForm(
-      group
-        ? { name: group.name, source: group.source, target: group.target }
-        : { name: "", source: "", target: "" },
-    );
-    setGroupOpen(true);
-  };
-
-  const saveGroup = async () => {
-    if (!form.source.trim()) {
-      message.warning("请填写源目录");
-      return;
-    }
-    try {
-      if (editing) {
-        await api.updateGroup(editing.id, form);
-      } else {
-        await api.createGroup(form);
-      }
-      setGroupOpen(false);
-      message.success("目录组已保存");
-      await loadGroups(false);
-    } catch (error) {
-      message.error(`保存失败：${(error as Error).message}`);
-    }
-  };
-
-  const removeGroup = async (group: DirectoryGroup) => {
-    try {
-      await api.deleteGroup(group.id);
-      message.success(`已删除目录组「${group.name}」`);
-      await loadGroups(false);
-    } catch (error) {
-      message.error(`删除失败：${(error as Error).message}`);
-    }
-  };
-
   const fileMap = useMemo(
     () => new Map((scan?.files ?? []).map((file) => [file.id, file])),
     [scan],
@@ -619,37 +462,46 @@ export default function ScanPage({
     [scan],
   );
 
+  const checkedSet = useMemo(() => new Set(checked), [checked]);
+  const selectionDep = filters.selection !== "all" ? checkedSet : null;
+
   const scanEntries = useMemo(() => {
     const entries = (queue?.entries ?? []).filter((entry) => entry.stage === "scan");
     return entries.filter((entry) =>
       entryMatches(entry, filters, {
         file: fileMap.get(entry.file_ids[0] ?? ""),
-        selected: checked.includes(entry.entry_id),
+        selected: selectionDep ? selectionDep.has(entry.entry_id) : false,
       }),
     );
-  }, [queue, filters, checked, fileMap]);
+  }, [queue, filters, selectionDep, fileMap]);
 
-  const filteredChecked = scanEntries.filter((entry) => checked.includes(entry.entry_id)).length;
-  const groupOptions = useMemo(
-    () =>
-      groups
-        .map((group) => ({ value: group.id, label: group.name }))
-        .concat(
-          scanEntries
-            .map((entry) => entry.group_id || "")
-            .filter((id, index, list) => id && groups.every((group) => group.id !== id) && list.indexOf(id) === index)
-            .map((id) => ({ value: id, label: id })),
-        ),
-    [groups, scanEntries],
+  const filteredChecked = useMemo(
+    () => scanEntries.filter((entry) => checkedSet.has(entry.entry_id)).length,
+    [scanEntries, checkedSet],
   );
+  const groupNameMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const item of groups) map.set(item.id, item.name);
+    for (const item of scan?.groups ?? []) {
+      if (item.name) map.set(item.id, item.name);
+    }
+    return map;
+  }, [groups, scan?.groups]);
+  const groupOptions = useMemo(() => {
+    const known = new Set(groups.map((group) => group.id));
+    const extras: { value: string; label: string }[] = [];
+    for (const entry of scanEntries) {
+      const id = entry.group_id || "";
+      if (id && !known.has(id)) {
+        known.add(id);
+        extras.push({ value: id, label: id });
+      }
+    }
+    return groups.map((group) => ({ value: group.id, label: group.name })).concat(extras);
+  }, [groups, scanEntries]);
 
   // 扫描页只改变展示分组，搜索、筛选、勾选状态都保持原样
   const groupedEntries = useMemo(() => {
-    const nameOfGroup = (groupId?: string) => {
-      const fromScan = scan?.groups?.find((item) => item.id === groupId);
-      const fromList = groups.find((item) => item.id === groupId);
-      return fromScan?.name || fromList?.name || "";
-    };
     const buckets = new Map<string, { key: string; label: string; entries: QueueEntry[] }>();
     for (const entry of scanEntries) {
       let key: string;
@@ -667,7 +519,7 @@ export default function ScanPage({
         const parts = rel.split("/").filter(Boolean);
         const dir = parts.length > 1 ? parts.slice(0, -1).join("/") : "";
         key = `dir:${entry.group_id || ""}:${dir}`;
-        const groupName = nameOfGroup(entry.group_id);
+        const groupName = entry.group_id ? groupNameMap.get(entry.group_id) || "" : "";
         label = `${groupName ? `${groupName} / ` : ""}${dir || "根目录"}`;
       }
       const bucket = buckets.get(key) ?? { key, label, entries: [] };
@@ -685,7 +537,16 @@ export default function ScanPage({
       );
     }
     return list;
-  }, [scanEntries, groupBy, groups, scan]);
+  }, [scanEntries, groupBy, groupNameMap]);
+
+  const [openGroupKeys, setOpenGroupKeys] = useState<string[]>([]);
+  const groupedKeySig = useMemo(
+    () => `${groupBy}:${groupedEntries.map((item) => item.key).join("|")}`,
+    [groupBy, groupedEntries],
+  );
+  useEffect(() => {
+    setOpenGroupKeys(groupedEntries.map((item) => item.key));
+  }, [groupedKeySig]);
 
   // 批量匹配按「作品组」去重：同一个组里勾了多行也只算一组；未归属条目另行统计
   const selectedWorkGroups = useMemo(() => {
@@ -695,7 +556,7 @@ export default function ScanPage({
     }
     const picked = new Map<string, QueueEntry>();
     for (const entry of scanEntries) {
-      if (!checked.includes(entry.entry_id) || !entry.work_id || picked.has(entry.work_id)) continue;
+      if (!checkedSet.has(entry.entry_id) || !entry.work_id || picked.has(entry.work_id)) continue;
       picked.set(entry.work_id, entry);
     }
     return [...picked.values()].map((entry) => ({
@@ -704,11 +565,11 @@ export default function ScanPage({
       year: entry.year,
       entry_count: counts.get(entry.work_id as string) ?? 1,
     }));
-  }, [checked, scanEntries]);
+  }, [checkedSet, scanEntries]);
 
   const selectedUnassigned = useMemo(
-    () => scanEntries.filter((entry) => checked.includes(entry.entry_id) && !entry.work_id).length,
-    [checked, scanEntries],
+    () => scanEntries.filter((entry) => checkedSet.has(entry.entry_id) && !entry.work_id).length,
+    [checkedSet, scanEntries],
   );
 
   // 合并记录保存在扫描结果里，刷新页面后仍然可以撤销最近一次合并
@@ -737,7 +598,8 @@ export default function ScanPage({
   };
 
   const toggleMany = (entryIds: string[], on: boolean) => {
-    const rest = checked.filter((id) => !entryIds.includes(id));
+    const removeSet = new Set(entryIds);
+    const rest = checked.filter((id) => !removeSet.has(id));
     const next = on ? [...rest, ...entryIds] : rest;
     setChecked(next);
     persistSelection(next);
@@ -770,7 +632,7 @@ export default function ScanPage({
       width: 40,
       render: (_, record) => (
         <Checkbox
-          checked={checked.includes(record.entry_id)}
+          checked={checkedSet.has(record.entry_id)}
           onChange={(event) => toggleEntry(record.entry_id, event.target.checked)}
         />
       ),
@@ -885,133 +747,34 @@ export default function ScanPage({
             onSettingsChanged={onSettingsChanged}
           />
         </div>
-        <Card id="sec-groups" data-section>
-        <Title level={5} style={{ marginTop: 0 }}>
-          1. 选择目录组（源目录 → 目标目录）
-        </Title>
-        <Text type="secondary">
-          每个目录组是一对“从哪里扫描 + 输出到哪里”。多个组之间必须相互独立（不能嵌套或重叠），
-          组内可以自由移动，禁止跨组移动。媒体根目录：<span className="mono">{mediaRoot || "-"}</span>
-        </Text>
-        {loadError && <Alert type="error" showIcon message={loadError} style={{ marginTop: 12 }} />}
-        {groupsLocked && (
-          <Alert
-            type="info"
-            showIcon
-            style={{ marginTop: 12 }}
-            message="执行任务进行中，目录组暂时锁定"
-            description="有任务正在执行或已暂停，完成后才能增删改目录组，避免组快照和实际文件对不上。"
-          />
-        )}
-        {groupErrors.length > 0 && (
-          <Alert
-            type="warning"
-            showIcon
-            style={{ marginTop: 12 }}
-            message="现有目录组存在问题，个别组扫描会失败"
-            description={
-              <Space direction="vertical" size={2}>
-                {groupErrors.map((item, index) => (
-                  <Text key={index} type="secondary" style={{ fontSize: 12 }}>
-                    {item}
-                  </Text>
-                ))}
-              </Space>
-            }
-          />
-        )}
-        <Table
-          rowKey="id"
-          size="small"
-          style={{ marginTop: 12 }}
-          pagination={false}
-          locale={{ emptyText: "还没有目录组，点右上角「添加目录组」" }}
-          dataSource={groups}
-          columns={[
-            {
-              title: "扫描",
-              width: 72,
-              render: (_, record) => (
-                <Checkbox
-                  checked={selected.includes(record.id)}
-                  onChange={(event) =>
-                    setSelected(
-                      event.target.checked
-                        ? [...selected, record.id]
-                        : selected.filter((id) => id !== record.id),
-                    )
-                  }
-                />
-              ),
-            },
-            { title: "名称", dataIndex: "name", width: 160 },
-            {
-              title: "源目录",
-              dataIndex: "source",
-              render: (value: string) => <span className="mono">{value}</span>,
-            },
-            {
-              title: "目标目录",
-              dataIndex: "target",
-              render: (value: string) => <span className="mono">{value}</span>,
-            },
-            {
-              title: "操作",
-              width: 150,
-              render: (_, record) => (
-                <Space size={4}>
-                  <Button
-                    size="small"
-                    icon={<EditOutlined />}
-                    disabled={groupsLocked}
-                    onClick={() => openGroup(record)}
-                  >
-                    编辑
-                  </Button>
-                  <Popconfirm
-                    title={`删除目录组「${record.name}」？`}
-                    description="已有扫描结果会保留当时的组快照，不受影响；新扫描将不再包含这个组。"
-                    okText="删除"
-                    cancelText="取消"
-                    disabled={groupsLocked}
-                    onConfirm={() => removeGroup(record)}
-                  >
-                    <Button size="small" danger icon={<DeleteOutlined />} disabled={groupsLocked} />
-                  </Popconfirm>
-                </Space>
-              ),
-            },
-          ]}
-          footer={() => (
-            <Space>
-              <Button icon={<PlusOutlined />} disabled={groupsLocked} onClick={() => openGroup()}>
-                添加目录组
+        <DirectoryGroupsCard
+          groups={groups}
+          selected={selected}
+          onSelectedChange={setSelected}
+          mediaRoot={mediaRoot}
+          groupsLocked={groupsLocked}
+          groupErrors={groupErrors}
+          loadError={loadError}
+          onReloadGroups={loadGroups}
+          actions={
+            <Space wrap style={{ marginTop: 12 }}>
+              <Button
+                type="primary"
+                icon={<PlayCircleOutlined />}
+                loading={scanning}
+                onClick={runScan}
+              >
+                开始扫描选中的目录组
               </Button>
-              {groupsLocked && <Text type="secondary">执行任务进行中，暂不能修改目录组</Text>}
+              {scan && (
+                <Button onClick={() => onScan(null)} disabled={scanning}>
+                  清空扫描结果
+                </Button>
+              )}
+              <Button onClick={() => setHistoryOpen(true)}>历史扫描</Button>
             </Space>
-          )}
+          }
         />
-
-        <div>
-          <Button
-            type="primary"
-            icon={<PlayCircleOutlined />}
-            loading={scanning}
-            onClick={runScan}
-            style={{ marginTop: 12 }}
-          >
-            开始扫描选中的目录组
-          </Button>
-          {scan && (
-            <Button onClick={() => onScan(null)} disabled={scanning} style={{ marginTop: 12 }}>
-              清空扫描结果
-            </Button>
-          )}
-          <Button onClick={openHistory} style={{ marginTop: 12 }}>
-            历史扫描
-          </Button>
-        </div>
-      </Card>
 
       {scan && (
         <Card id="sec-result" data-section>
@@ -1208,11 +971,13 @@ export default function ScanPage({
             />
           ) : (
             <Collapse
-              key={`${groupBy}:${groupedEntries.map((item) => item.key).join("|")}`}
-              defaultActiveKey={groupedEntries.map((item) => item.key)}
+              activeKey={openGroupKeys}
+              onChange={(keys) =>
+                setOpenGroupKeys(Array.isArray(keys) ? keys.map(String) : [String(keys)])
+              }
               items={groupedEntries.map(({ key, label, entries }) => {
                 const ids = entries.map((entry) => entry.entry_id);
-                const picked = ids.filter((id) => checked.includes(id)).length;
+                const picked = ids.filter((id) => checkedSet.has(id)).length;
                 return {
                   key,
                   label: (
@@ -1274,239 +1039,24 @@ export default function ScanPage({
         </Card>
       )}
 
-      <Modal
-        title={editing ? "编辑目录组" : "添加目录组"}
-        open={groupOpen}
-        onCancel={() => setGroupOpen(false)}
-        onOk={saveGroup}
-        okText="保存"
-        cancelText="取消"
-      >
-        <Space direction="vertical" style={{ width: "100%" }} size={12}>
-          <div>
-            <Text type="secondary">名称</Text>
-            <Input
-              value={form.name}
-              placeholder="例如 动画库"
-              onChange={(event) => setForm({ ...form, name: event.target.value })}
-            />
-          </div>
-          <div>
-            <Text type="secondary">源目录（从这里扫描）</Text>
-            <Space.Compact style={{ width: "100%" }}>
-              <Input
-                className="mono"
-                value={form.source}
-                placeholder={`例如 ${mediaRoot || "/media"}/动画`}
-                onChange={(event) => setForm({ ...form, source: event.target.value })}
-              />
-              <Button icon={<FolderOpenOutlined />} onClick={() => openBrowse(form.source || mediaRoot, "source")}>
-                浏览
-              </Button>
-            </Space.Compact>
-          </div>
-          <div>
-            <Text type="secondary">目标目录（输出到这里，留空 = 与源目录相同）</Text>
-            <Space.Compact style={{ width: "100%" }}>
-              <Input
-                className="mono"
-                value={form.target}
-                placeholder={`留空表示和源目录相同`}
-                onChange={(event) => setForm({ ...form, target: event.target.value })}
-              />
-              <Button icon={<FolderOpenOutlined />} onClick={() => openBrowse(form.target || mediaRoot, "target")}>
-                浏览
-              </Button>
-            </Space.Compact>
-          </div>
-          <Alert
-            type="info"
-            showIcon
-            message="组内会自动生成「作品 (年份)/Season xx」；组与组之间不允许目录嵌套或重叠。"
-          />
-        </Space>
-      </Modal>
-
-      <Modal
-        title={browseTarget === "target" ? "选择目标文件夹" : "选择源文件夹"}
-        open={browseOpen}
-        onCancel={() => setBrowseOpen(false)}
-        footer={
-          <Space>
-            <Button onClick={() => setBrowseOpen(false)}>取消</Button>
-            <Button
-              type="primary"
-              disabled={!browse || !!browse.error}
-              onClick={() => {
-                if (browse) {
-                  setForm((current) =>
-                    browseTarget === "target"
-                      ? { ...current, target: browse.path }
-                      : { ...current, source: browse.path },
-                  );
-                  setBrowseOpen(false);
-                }
-              }}
-            >
-              使用当前目录
-            </Button>
-          </Space>
-        }
-      >
-        {browse?.error ? (
-          <Alert type="error" showIcon message={browse.error} />
-        ) : (
-          <>
-            <Space style={{ marginBottom: 8 }}>
-              <Button size="small" disabled={!browse?.parent} onClick={() => openBrowse(browse?.parent ?? undefined, browseTarget ?? "source")}>
-                上一级
-              </Button>
-              <Text className="mono" style={{ fontSize: 12 }}>
-                {browse?.path}
-              </Text>
-            </Space>
-            <List
-              size="small"
-              bordered
-              dataSource={browse?.entries ?? []}
-              locale={{ emptyText: "没有子文件夹" }}
-              renderItem={(entry) => (
-                <List.Item style={{ cursor: "pointer" }} onClick={() => openBrowse(entry.path, browseTarget ?? "source")}>
-                  <Space>
-                    <FolderOpenOutlined />
-                    {entry.name}
-                  </Space>
-                </List.Item>
-              )}
-            />
-          </>
-        )}
-      </Modal>
-
-      <Modal
-        title="AI 辅助识别（建议）"
+      <AiIdentifyModal
         open={aiOpen}
-        width={760}
-        onCancel={() => setAiOpen(false)}
-        footer={
-          <Space>
-            <Checkbox checked={aiRemember} onChange={(event) => setAiRemember(event.target.checked)}>
-              记住这些写法（别名），下次自动复用
-            </Checkbox>
-            <Button onClick={() => setAiOpen(false)}>取消</Button>
-            <Button type="primary" loading={aiApplying} onClick={applyAiIdentify}>
-              确认勾选的建议
-            </Button>
-          </Space>
-        }
-      >
-        <Space direction="vertical" size={8} style={{ width: "100%" }}>
-          <Alert
-            type="warning"
-            showIcon
-            message="AI 只给建议，确认后才会写入；未确认的不会保存。只发送文件名和目录名，不发送文件内容。"
-          />
-          {aiNote && <Text type="secondary">{aiNote}</Text>}
-          {aiSuggestions.length === 0 ? (
-            <Empty description="AI 没有给出建议" />
-          ) : (
-            <div style={{ maxHeight: 440, overflowY: "auto" }}>
-              {aiSuggestions.map((item) => (
-                <div
-                  key={item.file_id}
-                  style={{
-                    display: "flex",
-                    gap: 8,
-                    padding: "8px 0",
-                    borderBottom: "1px solid var(--ani-border)",
-                  }}
-                >
-                  <Checkbox
-                    checked={aiChecked.includes(item.file_id)}
-                    onChange={(event) =>
-                      setAiChecked((prev) =>
-                        event.target.checked
-                          ? [...prev, item.file_id]
-                          : prev.filter((id) => id !== item.file_id),
-                      )
-                    }
-                  />
-                  <div style={{ flex: 1 }}>
-                    <div className="preview-name">{item.filename}</div>
-                    <Space wrap size={4} style={{ marginTop: 4 }}>
-                      <Tag color="purple">来自 AI</Tag>
-                      <Text strong>{item.title}</Text>
-                      {item.year != null && <Text type="secondary">({item.year})</Text>}
-                      {item.kind === "special" && <Tag>特典</Tag>}
-                      {item.kind === "movie" && <Tag>剧场版</Tag>}
-                      {item.kind !== "movie" && item.season != null && item.episode != null && (
-                        <Tag>
-                          {`S${String(item.season).padStart(2, "0")}E${String(item.episode).padStart(2, "0")}`}
-                        </Tag>
-                      )}
-                      {Object.entries(item.tags || {}).map(([key, value]) => (
-                        <Tag key={key}>
-                          {key}: {String(value)}
-                        </Tag>
-                      ))}
-                    </Space>
-                    {item.reason && (
-                      <div>
-                        <Text type="secondary" style={{ fontSize: 12 }}>
-                          判断依据：{item.reason}
-                        </Text>
-                      </div>
-                    )}
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-        </Space>
-      </Modal>
+        scanId={scan?.scan_id}
+        suggestions={aiSuggestions}
+        note={aiNote}
+        onClose={() => setAiOpen(false)}
+        onApplied={handleAiIdentifyApplied}
+      />
 
-      <Modal
-        title="历史扫描（最近 10 次，超过 14 天自动清理）"
+      <ScanHistoryModal
         open={historyOpen}
-        onCancel={() => setHistoryOpen(false)}
-        footer={null}
-        width={620}
-      >
-        <Alert
-          type="info"
-          showIcon
-          message="扫描结果保存在数据库里，容器重启后还能恢复；删除后不可找回。"
-          style={{ marginBottom: 12 }}
-        />
-        <List
-          loading={historyLoading}
-          dataSource={history}
-          locale={{ emptyText: "还没有保存的扫描记录" }}
-          renderItem={(record) => (
-            <List.Item
-              actions={[
-                <Button key="restore" size="small" onClick={() => restoreHistory(record)}>
-                  恢复
-                </Button>,
-                <Popconfirm
-                  key="delete"
-                  title="删除这条扫描记录？"
-                  onConfirm={() => removeHistory(record)}
-                >
-                  <Button size="small" danger>
-                    删除
-                  </Button>
-                </Popconfirm>,
-              ]}
-            >
-              <List.Item.Meta
-                title={`${record.file_count} 个文件`}
-                description={`扫描于 ${new Date(record.created_at).toLocaleString()}`}
-              />
-            </List.Item>
-          )}
-        />
-      </Modal>
+        onClose={() => setHistoryOpen(false)}
+        onRestored={(payload) => {
+          setChecked([]);
+          setFilters(EMPTY_FILTER);
+          onScan(payload);
+        }}
+      />
 
       {scan && (
         <BatchMatchModal

@@ -123,15 +123,19 @@ def build_entries(scan: dict) -> list[dict]:
         if seg:
             segment_work.setdefault((gid, seg), work)
 
+    subtitles_by_video: dict[str, list[str]] = {}
+    for subtitle_id, video_id in subtitle_owner.items():
+        subtitles_by_video.setdefault(video_id, []).append(subtitle_id)
+
     entries: list[dict] = []
     attached: set[str] = set()
     for row in video_rows:
         work_id, title, year = _work_of(row)
-        file_ids = [str(row["id"])]
-        for subtitle_id, video_id in subtitle_owner.items():
-            if video_id == str(row["id"]):
-                file_ids.append(subtitle_id)
-                attached.add(subtitle_id)
+        vid = str(row["id"])
+        file_ids = [vid]
+        for subtitle_id in subtitles_by_video.get(vid, ()):
+            file_ids.append(subtitle_id)
+            attached.add(subtitle_id)
         entries.append(_entry(f"f:{row['id']}", row, "video", file_ids, work_id, title, year))
 
     for row in files:
@@ -159,9 +163,11 @@ def build_entries(scan: dict) -> list[dict]:
 
     # 素材文件夹：整夹一个条目，只保留最外层
     ignored = [item for item in (scan.get("ignored_dirs") or []) if isinstance(item, dict)]
-    ignored_keys = [
-        (str(item.get("group_id") or ""), str(item.get("path") or "").strip("/")) for item in ignored
-    ]
+    ignored_set = {
+        (str(item.get("group_id") or ""), str(item.get("path") or "").strip("/"))
+        for item in ignored
+        if str(item.get("path") or "").strip("/")
+    }
     seen: set[str] = set()
     for item in ignored:
         gid = str(item.get("group_id") or "")
@@ -172,10 +178,8 @@ def build_entries(scan: dict) -> list[dict]:
         if folder_key in seen:
             continue
         seen.add(folder_key)
-        if any(
-            other_gid == gid and other_rel and rel.startswith(other_rel + "/")
-            for other_gid, other_rel in ignored_keys
-        ):
+        parts = rel.split("/")
+        if any((gid, "/".join(parts[:depth])) in ignored_set for depth in range(1, len(parts))):
             continue
         decision = (scan.get("special_decisions") or {}).get(folder_key)
         if isinstance(decision, dict) and decision.get("title"):
@@ -300,10 +304,30 @@ def apply_operation_result(scan: dict, operation: dict) -> None:
     items = list(operation.get("items") or [])
     if not items:
         return
+    items_by_file: dict[str, list[dict]] = {}
+    items_by_group: dict[str, list[dict]] = {}
+    for item in items:
+        fid = str(item.get("file_id") or "")
+        if fid:
+            items_by_file.setdefault(fid, []).append(item)
+        gid = str(item.get("group_id") or "")
+        items_by_group.setdefault(gid, []).append(item)
+
     for entry in get_entries(scan):
         if entry.get("stage") != "preview":
             continue
-        relevant = _entry_items(entry, items)
+        if entry.get("is_folder"):
+            gid = str(entry.get("group_id") or "")
+            rel = str(entry.get("rel_path") or "")
+            relevant = [
+                item
+                for item in items_by_group.get(gid, ())
+                if _folder_path_matches(rel, str(item.get("original_path") or ""))
+            ]
+        else:
+            relevant = []
+            for file_id in entry.get("file_ids") or []:
+                relevant.extend(items_by_file.get(str(file_id), ()))
         if not relevant:
             continue
         statuses = [str(item.get("status") or "") for item in relevant]
@@ -333,9 +357,13 @@ def apply_operation_result(scan: dict, operation: dict) -> None:
 
 def overview(scan: dict) -> dict:
     entries = get_entries(scan)
+    stage_counts = {stage: 0 for stage in STAGES}
+    for entry in entries:
+        stage = str(entry.get("stage") or "scan")
+        stage_counts[stage] = stage_counts.get(stage, 0) + 1
     return {
         "entries": entries,
-        "counts": counts(scan),
+        "counts": stage_counts,
         "groups": scan.get("groups") or [],
         "total": len(entries),
     }

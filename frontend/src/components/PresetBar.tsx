@@ -83,11 +83,16 @@ export default function PresetBar({
   const [saveAsName, setSaveAsName] = useState("");
 
   useEffect(() => {
-    Promise.all([api.configSchema(), api.config()])
-      .then(([schemaResult, configResult]) => {
-        setSchema(schemaResult);
-        setValues(configResult.values);
-      })
+    api
+      .configSchema()
+      .then(setSchema)
+      .catch((error) => message.error(`读取工作流设置失败：${(error as Error).message}`));
+  }, []);
+
+  useEffect(() => {
+    api
+      .config()
+      .then((configResult) => setValues(configResult.values))
       .catch((error) => message.error(`读取工作流设置失败：${(error as Error).message}`));
   }, [settingsVersion]);
 
@@ -182,7 +187,6 @@ export default function PresetBar({
     try {
       const result = await api.saveConfig(values);
       setValues(result.values);
-      await refreshDirty(workflowPresetId);
       onSettingsChanged();
       message.success("微调已保存，工作流预设会显示「已修改」");
     } catch (error) {
@@ -233,7 +237,6 @@ export default function PresetBar({
       await reloadWorkflowPresets(created.id);
       setSaveAsOpen(false);
       setSaveAsName("");
-      onWorkflowPresetChange(created.id);
       message.success(`已另存为新工作流预设「${created.name}」`);
     } catch (error) {
       message.error(`另存失败：${(error as Error).message}`);

@@ -92,7 +92,8 @@ class _Context:
             if cached is not None:
                 return cached
         try:
-            items = sorted(os.scandir(directory), key=lambda entry: entry.name.lower())
+            with os.scandir(directory) as iterator:
+                items = sorted(iterator, key=lambda entry: entry.name.lower())
         except OSError:
             return None
         if self.low_io:
@@ -157,13 +158,14 @@ def _walk(directory: Path, ctx: _Context, entries: list[os.DirEntry] | None = No
         if len(ctx.found) >= ctx.limit:
             return
         name = entry.name
-        # 每个条目只 stat 一次：拿到类型和大小，后面解析时不再重复 stat。
+        if name.startswith("."):
+            continue
         try:
-            info = entry.stat(follow_symlinks=False)
+            is_dir = entry.is_dir(follow_symlinks=False)
         except OSError:
             continue
-        if stat_module.S_ISDIR(info.st_mode):
-            if name.startswith(".") or name in IGNORED_DIRS:
+        if is_dir:
+            if name in IGNORED_DIRS:
                 continue
             sub = Path(entry.path)
             if ctx.exclude:
@@ -179,24 +181,27 @@ def _walk(directory: Path, ctx: _Context, entries: list[os.DirEntry] | None = No
                     ctx.add_ignored(sub, "ova")
                     continue
                 # move：忽略历史标记文件，保证切换策略后 OVA 能被扫到
-                _walk(sub, ctx, ctx.entries(sub) if ctx.low_io else None)
+                _walk(sub, ctx, ctx.entries(sub))
                 continue
             if ctx.ignore_special and lowered in ctx.special_names:
                 ctx.add_ignored(sub, "special")
-                _collect_ignored_videos(sub, ctx, entries=ctx.entries(sub) if ctx.low_io else None)
+                _collect_ignored_videos(sub, ctx, entries=ctx.entries(sub))
                 continue
-            if ctx.low_io:
-                # 目录列表已经读过，直接用文件名判断，省掉每个目录两次 stat。
-                names = {child.name.lower() for child in (ctx.entries(sub) or [])}
-                has_marker = any(marker in names for marker in MARKER_CANDIDATES)
-            else:
-                has_marker = any((sub / marker).exists() for marker in MARKER_CANDIDATES)
-            if has_marker:
+            # 一次读取子目录列表同时判断标记文件，避免每个目录额外做两次 stat 与二次 scandir
+            sub_entries = ctx.entries(sub)
+            if sub_entries is None:
+                continue
+            names = {child.name.lower() for child in sub_entries}
+            if any(marker in names for marker in MARKER_CANDIDATES):
                 ctx.add_ignored(sub, "marker")
                 continue
-            _walk(sub, ctx, ctx.entries(sub) if ctx.low_io else None)
-        elif stat_module.S_ISREG(info.st_mode):
-            if name.startswith("."):
+            _walk(sub, ctx, sub_entries)
+        else:
+            try:
+                info = entry.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if not stat_module.S_ISREG(info.st_mode):
                 continue
             path = Path(entry.path)
             if ctx.all_files or path.suffix.lower() in VIDEO_EXTENSIONS:

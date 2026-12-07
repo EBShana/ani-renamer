@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
 import re
 import unicodedata
 from pathlib import Path
@@ -14,7 +15,8 @@ TOKEN_RE = re.compile(r"({{|}})|{(?P<key>[A-Za-z_][A-Za-z0-9_]*)(?::(?P<spec>[^{
 FORMAT_SPEC_RE = re.compile(r"0(\d{1,2})")
 
 
-def _parse_tokens(pattern: str) -> tuple[list[tuple], list[str]]:
+@lru_cache(maxsize=128)
+def _parse_tokens_cached(pattern: str) -> tuple[tuple[tuple, ...], tuple[str, ...]]:
     tokens: list[tuple] = []
     errors: list[str] = []
     position = 0
@@ -37,7 +39,12 @@ def _parse_tokens(pattern: str) -> tuple[list[tuple], list[str]]:
         if token[0] == "lit" and ("{" in token[1] or "}" in token[1]):
             errors.append("存在未闭合或多余的括号")
             break
-    return tokens, errors
+    return tuple(tokens), tuple(errors)
+
+
+def _parse_tokens(pattern: str) -> tuple[list[tuple], list[str]]:
+    tokens, errors = _parse_tokens_cached(pattern)
+    return list(tokens), list(errors)
 
 
 def _format_value(value: object, spec: str, key: str, errors: list[str]) -> str:

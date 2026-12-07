@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Alert,
   Button,
@@ -9,7 +9,6 @@ import {
   Divider,
   Empty,
   Input,
-  InputNumber,
   Modal,
   Progress,
   Row,
@@ -39,15 +38,15 @@ import type { ColumnsType } from "antd/es/table";
 import type { DataNode } from "antd/es/tree";
 import { api } from "../api";
 import PageSections from "../components/SectionNav";
+import AutoExecuteModal from "../components/template/AutoExecuteModal";
+import ConflictModal, { statsText } from "../components/template/ConflictModal";
+import DuplicatesCard from "../components/template/DuplicatesCard";
+import NamingOptionsPanel from "../components/template/NamingOptionsPanel";
 import type {
   Category,
-  ConflictAction,
-  ConflictItem,
-  ConflictView,
   DuplicateGroup,
   ExecuteRow,
   FieldPayload,
-  GateResult,
   Kind,
   OperationProgress,
   NamingPreset,
@@ -71,30 +70,6 @@ const DECISION_SOURCE_LABELS: Record<string, string> = {
   ai: "AI 决策（预留）",
   "": "未知",
 };
-
-const RESOLVE_LABELS: Record<string, string> = {
-  skip: "跳过",
-  overwrite: "覆盖",
-  suffix: "生成副本",
-  "merge-skip": "合并（同名项跳过）",
-  "merge-overwrite": "合并（同名项覆盖）",
-  "merge-suffix": "合并（同名项生成副本）",
-};
-
-const FILE_ACTION_OPTIONS: { value: ConflictAction; label: string }[] = [
-  { value: "skip", label: "跳过" },
-  { value: "overwrite", label: "覆盖" },
-  { value: "suffix", label: "生成副本" },
-];
-
-const FOLDER_ACTION_OPTIONS: { value: ConflictAction; label: string }[] = [
-  { value: "skip", label: "整体跳过" },
-  { value: "overwrite", label: "整体覆盖" },
-  { value: "suffix", label: "整体生成副本" },
-  { value: "merge-skip", label: "合并：同名项跳过" },
-  { value: "merge-overwrite", label: "合并：同名项覆盖" },
-  { value: "merge-suffix", label: "合并：同名项生成副本" },
-];
 
 const OPERATION_STATUS_TAGS: Record<string, { color: string; label: string }> = {
   queued: { color: "blue", label: "排队中" },
@@ -246,13 +221,6 @@ const KIND_TABS: { key: Kind; label: string }[] = [
   { key: "movie", label: "剧场版" },
 ];
 
-const KIND_COLORS: Record<string, string> = {
-  episode: "blue",
-  special: "purple",
-  movie: "gold",
-  unknown: "red",
-};
-
 const STATUS_TAGS: Record<string, { color: string; label: string }> = {
   ok: { color: "green", label: "可执行" },
   warning: { color: "orange", label: "需注意" },
@@ -317,17 +285,8 @@ export default function TemplatePage({
   const [saveAsOpen, setSaveAsOpen] = useState(false);
   const [saveAsName, setSaveAsName] = useState("");
   const [executing, setExecuting] = useState(false);
-  // 自动执行授权：先看门槛，全绿才能填确认人并生成一次性授权
   const [autoOpen, setAutoOpen] = useState(false);
-  const [autoLoading, setAutoLoading] = useState(false);
-  const [autoSubmitting, setAutoSubmitting] = useState(false);
-  const [autoRunId, setAutoRunId] = useState("");
-  const [autoEnabled, setAutoEnabled] = useState(false);
-  const [autoGate, setAutoGate] = useState<GateResult | null>(null);
-  const [autoRisk, setAutoRisk] = useState<{ version: string; text: string } | null>(null);
-  const [autoName, setAutoName] = useState("");
   const [previewNonce, setPreviewNonce] = useState(0);
-  const [duplicateChecked, setDuplicateChecked] = useState<Record<string, string[]>>({});
   const [explainFiles, setExplainFiles] = useState<string[] | null>(null);
   const [progress, setProgress] = useState<OperationProgress | null>(null);
   const [history, setHistory] = useState<OperationRecord[]>([]);
@@ -335,18 +294,14 @@ export default function TemplatePage({
     Record<string, ExecuteRow[] | "loading">
   >({});
   const [undoing, setUndoing] = useState("");
-  const [conflictView, setConflictView] = useState<ConflictView | null>(null);
-  const [conflictChoices, setConflictChoices] = useState<Record<number, ConflictAction>>({});
-  const [conflictChecked, setConflictChecked] = useState<number[]>([]);
-  const [conflictLoading, setConflictLoading] = useState(false);
-  const [overwriteConfirm, setOverwriteConfirm] = useState<{
-    targets: ConflictItem[];
-    folderOverwrite: boolean;
-    choices: { seq: number; action: ConflictAction }[];
-  } | null>(null);
+  const [conflictOpId, setConflictOpId] = useState<string | null>(null);
   const openedConflictRef = useRef<string | null>(null);
   const editorRef = useRef<HTMLTextAreaElement | null>(null);
   const importRef = useRef<HTMLInputElement | null>(null);
+  const previewReqRef = useRef(0);
+  const explainFilesRef = useRef<string[] | null>(null);
+  const skipConfigFetchRef = useRef(false);
+  explainFilesRef.current = explainFiles;
 
   const loadHistory = async () => {
     try {
@@ -385,9 +340,14 @@ export default function TemplatePage({
     const id = progress?.operation_id;
     const status = progress?.status;
     if (!id || !status || !ACTIVE_STATUSES.includes(status)) return;
+    let cancelled = false;
+    let inFlight = false;
     const timer = window.setInterval(async () => {
+      if (inFlight || cancelled) return;
+      inFlight = true;
       try {
         const next = await api.progress(id);
+        if (cancelled) return;
         setProgress(next);
         if (!ACTIVE_STATUSES.includes(next.status)) {
           await loadHistory();
@@ -396,10 +356,15 @@ export default function TemplatePage({
         }
       } catch {
         // 轮询失败下一次再试
+      } finally {
+        inFlight = false;
       }
     }, 1200);
-    return () => window.clearInterval(timer);
-  }, [progress?.operation_id, progress?.status]);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [progress?.operation_id, progress?.status, reloadQueue]);
 
   useEffect(() => {
     api
@@ -409,6 +374,10 @@ export default function TemplatePage({
   }, []);
 
   useEffect(() => {
+    if (skipConfigFetchRef.current) {
+      skipConfigFetchRef.current = false;
+      return;
+    }
     api
       .config()
       .then((result) => setConfigValues(result.values))
@@ -467,10 +436,20 @@ export default function TemplatePage({
     () => (queue?.entries ?? []).filter((entry) => entry.stage === "preview"),
     [queue],
   );
-  const previewEntryIds = previewEntries.map((entry) => entry.entry_id).join(",");
+  const previewEntryIds = useMemo(
+    () => previewEntries.map((entry) => entry.entry_id).join(","),
+    [previewEntries],
+  );
+  const hasQueue = Boolean(queue);
+  const draftId = draft?.id ?? "";
+  const draftTemplatesKey = useMemo(
+    () => (draft ? JSON.stringify(draft.templates) : ""),
+    [draft?.templates],
+  );
 
   useEffect(() => {
     if (!draft) return;
+    const seq = ++previewReqRef.current;
     const timer = window.setTimeout(async () => {
       const template = draft.templates[kind];
       setLoading(true);
@@ -481,19 +460,22 @@ export default function TemplatePage({
             scan_id: scan?.scan_id,
             naming_preset_id: draft.id,
             templates: draft.templates,
-            file_ids: queue
+            file_ids: hasQueue
               ? previewEntries.flatMap((entry) => (entry.is_folder ? [] : entry.file_ids))
               : undefined,
-            folder_ids: queue
+            folder_ids: hasQueue
               ? previewEntries.filter((entry) => entry.is_folder).map((entry) => entry.folder_key || "")
               : undefined,
           }),
         ]);
+        if (seq !== previewReqRef.current) return;
         setValidation(checked);
         setPreview(result);
-        if (explainFiles && explainFiles.length) {
+        const pendingExplain = explainFilesRef.current;
+        if (pendingExplain && pendingExplain.length) {
+          const explainSet = new Set(pendingExplain);
           const names = result.rows
-            .filter((row) => row.file_id && explainFiles.includes(row.file_id) && row.new_name)
+            .filter((row) => row.file_id && explainSet.has(row.file_id) && row.new_name)
             .map((row) => row.new_name);
           if (names.length) {
             message.success(`模板已加入区分变量，将生成：${names.slice(0, 4).join(" / ")}`);
@@ -501,17 +483,22 @@ export default function TemplatePage({
           setExplainFiles(null);
         }
       } catch (error) {
+        if (seq !== previewReqRef.current) return;
+        setExplainFiles(null);
         message.error(`预览失败：${(error as Error).message}`);
       } finally {
-        setLoading(false);
+        if (seq === previewReqRef.current) setLoading(false);
       }
     }, 450);
     return () => window.clearTimeout(timer);
-  }, [draft, kind, scan?.scan_id, configValues, queue, previewEntryIds, previewNonce]);
+  }, [draftId, draftTemplatesKey, kind, scan?.scan_id, configValues, hasQueue, previewEntryIds, previewNonce]);
 
   const updateConfig = async (patch: Record<string, unknown>) => {
+    const changed = Object.entries(patch).some(([key, value]) => configValues[key] !== value);
+    if (!changed) return;
     try {
       const result = await api.saveConfig({ ...configValues, ...patch });
+      skipConfigFetchRef.current = true;
       setConfigValues(result.values);
       onSettingsChanged();
       message.success("命名选项已保存，点「保存」写回命名预设后就会显示「和预设一致」");
@@ -668,154 +655,32 @@ export default function TemplatePage({
     }
   };
 
-  const openConflicts = async (operationId: string) => {
-    setConflictLoading(true);
-    try {
-      const view = await api.conflicts(operationId);
-      const defaults: Record<number, ConflictAction> = {};
-      for (const item of [...view.files, ...view.folders]) defaults[item.seq] = "skip";
-      setConflictChoices(defaults);
-      setConflictChecked([]);
-      setConflictView(view);
-    } catch (error) {
-      message.error(`读取冲突失败：${(error as Error).message}`);
-    } finally {
-      setConflictLoading(false);
-    }
-  };
+  const openConflicts = useCallback((operationId: string) => {
+    setConflictOpId(operationId);
+  }, []);
+
+  const closeConflicts = useCallback(() => {
+    setConflictOpId(null);
+  }, []);
 
   useEffect(() => {
     const id = progress?.operation_id;
     if (!id || progress?.status !== "conflict") return;
     if (openedConflictRef.current === id) return;
     openedConflictRef.current = id;
-    void openConflicts(id);
-  }, [progress?.operation_id, progress?.status]);
+    openConflicts(id);
+  }, [progress?.operation_id, progress?.status, openConflicts]);
 
-  const toggleConflictCheck = (seq: number, on: boolean) => {
-    setConflictChecked((prev) => (on ? [...prev, seq] : prev.filter((item) => item !== seq)));
-  };
-
-  const applyConflictAction = (items: ConflictItem[], action: ConflictAction) => {
-    const ids = items.map((item) => item.seq);
-    const picked = ids.filter((id) => conflictChecked.includes(id));
-    const scope = picked.length ? picked : ids;
-    setConflictChoices((prev) => {
-      const next = { ...prev };
-      for (const id of scope) next[id] = action;
-      return next;
-    });
-    message.success(`已把 ${scope.length} 项设为「${RESOLVE_LABELS[action] ?? action}」`);
-  };
-
-  const statsText = (stats: {
-    file_skip?: number;
-    file_overwrite?: number;
-    file_suffix?: number;
-    folder_skip?: number;
-    folder_overwrite?: number;
-    folder_suffix?: number;
-    merge_folders?: number;
-    merge_skip?: number;
-    merge_overwrite?: number;
-    merge_suffix?: number;
-    merged_files?: number;
-  }) => {
-    const overwrite = (stats.file_overwrite ?? 0) + (stats.folder_overwrite ?? 0);
-    const skip = (stats.file_skip ?? 0) + (stats.folder_skip ?? 0) + (stats.merge_skip ?? 0);
-    const suffix =
-      (stats.file_suffix ?? 0) + (stats.folder_suffix ?? 0) + (stats.merge_suffix ?? 0);
-    const merge = stats.merge_folders ?? 0;
-    const moved = stats.merged_files ?? 0;
-    return `覆盖 ${overwrite} · 跳过 ${skip} · 生成副本 ${suffix} · 合并 ${merge} 个文件夹（移入 ${moved} 个文件）`;
-  };
-
-  const doResolve = async (
-    choices: { seq: number; action: ConflictAction }[],
-    confirmOverwrite = false,
-  ) => {
-    if (!conflictView) return;
-    setConflictLoading(true);
-    try {
-      const result = await api.resolve(conflictView.operation_id, choices, confirmOverwrite);
-      message.success(`冲突处理已提交：${statsText(result.resolution)}`);
+  const handleConflictResolved = useCallback(
+    async (nextProgress: OperationProgress) => {
       openedConflictRef.current = null;
-      setConflictView(null);
-      setOverwriteConfirm(null);
-      setProgress(await api.progress(result.operation_id));
+      setConflictOpId(null);
+      setProgress(nextProgress);
       await loadHistory();
       await reloadQueue();
-    } catch (error) {
-      message.error(`处理冲突失败：${(error as Error).message}`);
-    } finally {
-      setConflictLoading(false);
-    }
-  };
-
-  const submitConflicts = () => {
-    if (!conflictView) return;
-    const choices = [...conflictView.files, ...conflictView.folders].map((item) => ({
-      seq: item.seq,
-      action: (conflictChoices[item.seq] ?? "skip") as ConflictAction,
-    }));
-    const actionBySeq = new Map(choices.map((item) => [item.seq, item.action]));
-    const risky = [...conflictView.files, ...conflictView.folders].filter((item) => {
-      const action = actionBySeq.get(item.seq);
-      return action === "overwrite" || action === "merge-overwrite";
-    });
-    const folderOverwrite = conflictView.folders.some(
-      (item) => actionBySeq.get(item.seq) === "overwrite",
-    );
-    if (risky.length) {
-      setOverwriteConfirm({ targets: risky, folderOverwrite, choices });
-      return;
-    }
-    void doResolve(choices);
-  };
-
-  const conflictSections = (items: ConflictItem[]): { groupId: string; items: ConflictItem[] }[] => {
-    const map = new Map<string, ConflictItem[]>();
-    for (const item of items) {
-      const key = String(item.group_id ?? "");
-      const list = map.get(key) ?? [];
-      list.push(item);
-      map.set(key, list);
-    }
-    return Array.from(map.entries()).map(([groupId, groupItems]) => ({ groupId, items: groupItems }));
-  };
-
-  const decideDuplicate = async (
-    key: string,
-    action: "exclude" | "keep" | "keep_all" | "reset",
-  ) => {
-    if (!scan) return;
-    const fileIds = duplicateChecked[key] ?? [];
-    if ((action === "exclude" || action === "keep") && !fileIds.length) {
-      message.warning(
-        action === "exclude" ? "请先勾选要排除的文件" : "请先勾选要保留的文件（例如修正版 v2）",
-      );
-      return;
-    }
-    try {
-      await api.duplicateDecision({
-        scan_id: scan.scan_id,
-        key,
-        action,
-        file_ids: fileIds,
-      });
-      message.success(
-        action === "keep_all"
-          ? "已选择全部保留，请在模板里加入能区分版本的变量"
-          : action === "reset"
-            ? "已撤销这组重复集的选择"
-            : "重复集处理已保存",
-      );
-      setDuplicateChecked((prev) => ({ ...prev, [key]: [] }));
-      setPreviewNonce((value) => value + 1);
-    } catch (error) {
-      message.error(`保存重复集选择失败：${(error as Error).message}`);
-    }
-  };
+    },
+    [reloadQueue],
+  );
 
   const addTemplateVariable = (group: DuplicateGroup, key: "resolution" | "group") => {
     if (!draft) return;
@@ -1067,10 +932,6 @@ export default function TemplatePage({
     });
   };
 
-  if (!namingPresets.length) {
-    return <Empty description="还没有命名预设，请检查后端是否正常" />;
-  }
-
   const rowsByEntry = useMemo(() => {
     const map = new Map<string, PreviewRow[]>();
     for (const row of preview?.rows ?? []) {
@@ -1082,6 +943,31 @@ export default function TemplatePage({
     }
     return map;
   }, [preview]);
+
+  const entryMetaById = useMemo(() => {
+    const map = new Map<
+      string,
+      { main: PreviewRow | undefined; subtitleCount: number; rowStatus: "error" | "warning" | undefined }
+    >();
+    for (const [entryId, rows] of rowsByEntry.entries()) {
+      let main: PreviewRow | undefined;
+      let subtitleCount = 0;
+      let hasError = false;
+      let hasWarning = false;
+      for (const row of rows) {
+        if (!main && row.category === "video") main = row;
+        if (row.category === "subtitle") subtitleCount += 1;
+        if (row.status === "error") hasError = true;
+        else if (row.status === "warning") hasWarning = true;
+      }
+      map.set(entryId, {
+        main: main ?? rows[0],
+        subtitleCount,
+        rowStatus: hasError ? "error" : hasWarning ? "warning" : undefined,
+      });
+    }
+    return map;
+  }, [rowsByEntry]);
 
   const fileById = useMemo(
     () => new Map<string, ParsedFile>((scan?.files ?? []).map((file) => [file.id, file])),
@@ -1140,10 +1026,6 @@ export default function TemplatePage({
       });
     }
 
-    const countFiles = (node: FolderNode): number =>
-      node.files.length +
-      [...node.folders.values()].reduce((sum, child) => sum + countFiles(child), 0);
-
     const folderKeys: string[] = [];
     const leafTitle = (row: PreviewRow, name: string) => (
       <Space size={6}>
@@ -1157,37 +1039,46 @@ export default function TemplatePage({
         </Text>
       </Space>
     );
-    const convert = (node: FolderNode): DataNode => {
+    const convert = (node: FolderNode): { data: DataNode; count: number } => {
       folderKeys.push(node.key);
       const folders = [...node.folders.values()].sort((a, b) =>
         a.name.localeCompare(b.name, "zh"),
       );
       const files = [...node.files].sort((a, b) => a.name.localeCompare(b.name, "zh"));
-      const children: DataNode[] = [
-        ...folders.map(convert),
-        ...files.map((file) => ({
+      let totalCount = files.length;
+      const childNodes: DataNode[] = [];
+      for (const folder of folders) {
+        const sub = convert(folder);
+        totalCount += sub.count;
+        childNodes.push(sub.data);
+      }
+      for (const file of files) {
+        childNodes.push({
           key: file.key,
           isLeaf: true,
           title: leafTitle(file.row, file.name),
-        })),
-      ];
+        });
+      }
       return {
-        key: node.key,
-        title: (
-          <Space size={6}>
-            <FolderOutlined />
-            <span>{node.name}</span>
-            <Text type="secondary" style={{ fontSize: 12 }}>
-              {countFiles(node)} 个文件
-            </Text>
-          </Space>
-        ),
-        children,
+        count: totalCount,
+        data: {
+          key: node.key,
+          title: (
+            <Space size={6}>
+              <FolderOutlined />
+              <span>{node.name}</span>
+              <Text type="secondary" style={{ fontSize: 12 }}>
+                {totalCount} 个文件
+              </Text>
+            </Space>
+          ),
+          children: childNodes,
+        },
       };
     };
     const rootNodes = [...roots.values()].sort((a, b) => a.key.localeCompare(b.key, "zh"));
     return {
-      treeData: rootNodes.map(convert),
+      treeData: rootNodes.map((node) => convert(node).data),
       folderKeys,
       total: preview?.rows?.length ?? 0,
     };
@@ -1198,22 +1089,21 @@ export default function TemplatePage({
     setExpandedKeys(previewTree.folderKeys);
   }, [previewTree]);
 
+  const checkedEntrySet = useMemo(() => new Set(checkedEntries), [checkedEntries]);
+  const selectionFilterActive = filters.selection !== "all";
+  const selectionDep = selectionFilterActive ? checkedEntrySet : null;
+
   const filteredEntries = useMemo(
     () =>
       previewEntries.filter((entry) => {
-        const rows = rowsByEntry.get(entry.entry_id) ?? [];
-        const rowStatus = rows.some((row) => row.status === "error")
-          ? "error"
-          : rows.some((row) => row.status === "warning")
-            ? "warning"
-            : undefined;
+        const meta = entryMetaById.get(entry.entry_id);
         return entryMatches(entry, filters, {
           file: fileById.get(entry.file_ids[0] ?? ""),
-          rowStatus,
-          selected: checkedEntries.includes(entry.entry_id),
+          rowStatus: meta?.rowStatus,
+          selected: selectionDep ? selectionDep.has(entry.entry_id) : false,
         });
       }),
-    [previewEntries, rowsByEntry, filters, checkedEntries, fileById],
+    [previewEntries, entryMetaById, filters, selectionDep, fileById],
   );
 
   const groupOptions = useMemo(
@@ -1225,7 +1115,10 @@ export default function TemplatePage({
     [scan],
   );
 
-  const filteredSelected = filteredEntries.filter((entry) => checkedEntries.includes(entry.entry_id)).length;
+  const filteredSelected = useMemo(
+    () => filteredEntries.filter((entry) => checkedEntrySet.has(entry.entry_id)).length,
+    [filteredEntries, checkedEntrySet],
+  );
 
   const previewGroups = useMemo(() => {
     const map = new Map<string, QueueEntry[]>();
@@ -1246,16 +1139,22 @@ export default function TemplatePage({
     }));
   }, [filteredEntries]);
 
-  const activeChecked = checkedEntries.filter((id) =>
-    previewEntries.some((entry) => entry.entry_id === id),
+  const previewEntryIdSet = useMemo(
+    () => new Set(previewEntries.map((entry) => entry.entry_id)),
+    [previewEntries],
+  );
+  const activeChecked = useMemo(
+    () => checkedEntries.filter((id) => previewEntryIdSet.has(id)),
+    [checkedEntries, previewEntryIdSet],
+  );
+  const activeCheckedSet = useMemo(() => new Set(activeChecked), [activeChecked]);
+
+  const selectedPreviewEntries = useMemo(
+    () => previewEntries.filter((entry) => activeCheckedSet.has(entry.entry_id)),
+    [previewEntries, activeCheckedSet],
   );
 
-  const refreshAutoGate = async (runId: string) => {
-    const result = await api.gateCheck(runId);
-    setAutoGate(result.gate);
-  };
-
-  const openAutoExecute = async () => {
+  const openAutoExecute = () => {
     if (!scan) {
       message.warning("请先在「扫描」页扫描真实文件，内置示例不能执行");
       return;
@@ -1269,87 +1168,14 @@ export default function TemplatePage({
       return;
     }
     setAutoOpen(true);
-    setAutoLoading(true);
-    setAutoGate(null);
-    setAutoName("");
-    try {
-      const current = await api.currentRun();
-      if (!current.run) {
-        message.error("还没有本次运行记录，请先扫描并生成预览");
-        setAutoOpen(false);
-        return;
-      }
-      setAutoRunId(current.run.id);
-      const state = await api.autoExecuteState(current.run.id);
-      setAutoEnabled(state.enabled);
-      setAutoRisk(state.risk);
-      await refreshAutoGate(current.run.id);
-    } catch (error) {
-      message.error(`读取门槛结果失败：${(error as Error).message}`);
-      setAutoOpen(false);
-    } finally {
-      setAutoLoading(false);
-    }
   };
 
-  const gateFix = (checkId: string) => {
-    setAutoOpen(false);
-    if (checkId === "unassigned_clear" || checkId === "season_clear") {
-      onGoMatch();
-      return;
-    }
-    document.getElementById("sec-preview")?.scrollIntoView({ behavior: "smooth", block: "start" });
-  };
+  const closeAutoExecute = useCallback(() => setAutoOpen(false), []);
 
-  const confirmAutoExecute = async () => {
-    if (!autoRunId || !scan || !draft) return;
-    const name = autoName.trim();
-    if (!name) {
-      message.warning("请填写确认人");
-      return;
-    }
-    const selected = previewEntries.filter((entry) => checkedEntries.includes(entry.entry_id));
-    if (!selected.length) {
-      message.warning("请先勾选要执行的条目");
-      return;
-    }
-    setAutoSubmitting(true);
-    try {
-      const auth = await api.authorizeAutoExecute(autoRunId, name);
-      const authorizationId = auth.authorization?.id;
-      if (!authorizationId) throw new Error("没有拿到授权编号");
-      const selectedFileIds = selected.flatMap((entry) => (entry.is_folder ? [] : entry.file_ids));
-      const selectedFolderIds = selected
-        .filter((entry) => entry.is_folder)
-        .map((entry) => entry.folder_key || "");
-      const result = await api.autoExecute(autoRunId, {
-        authorization_id: authorizationId,
-        scan_id: scan.scan_id,
-        naming_preset_id: draft.id,
-        templates: draft.templates,
-        file_ids: selectedFileIds,
-        folder_ids: selectedFolderIds,
-        confirm_risks: true,
-      });
-      if (result.auto_execute?.started) {
-        message.success("已授权并开始自动执行；这条授权已经使用，不能再用。");
-        setAutoOpen(false);
-        setAutoName("");
-        if (result.operation_id) setProgress(await api.progress(result.operation_id));
-        await loadHistory();
-      } else {
-        message.warning(
-          result.auto_execute?.message || result.message || "执行没有启动，授权未被使用",
-        );
-        await refreshAutoGate(autoRunId);
-      }
-    } catch (error) {
-      message.error(`自动执行失败：${(error as Error).message}`);
-      await refreshAutoGate(autoRunId).catch(() => undefined);
-    } finally {
-      setAutoSubmitting(false);
-    }
-  };
+  const handleAutoExecuteStarted = useCallback(async (operationId?: string) => {
+    if (operationId) setProgress(await api.progress(operationId));
+    await loadHistory();
+  }, []);
 
   const persistSelection = (ids: string[]) => {
     if (scan) void api.saveSelection(scan.scan_id, "preview", ids).catch(() => undefined);
@@ -1374,7 +1200,7 @@ export default function TemplatePage({
       width: 40,
       render: (_, entry) => (
         <Checkbox
-          checked={activeChecked.includes(entry.entry_id)}
+          checked={activeCheckedSet.has(entry.entry_id)}
           onChange={(event) => toggleEntry(entry.entry_id, event.target.checked)}
         />
       ),
@@ -1395,8 +1221,7 @@ export default function TemplatePage({
     {
       title: "新名称 / 目标路径",
       render: (_, entry) => {
-        const rows = rowsByEntry.get(entry.entry_id) ?? [];
-        const main = rows.find((row) => row.category === "video") ?? rows[0];
+        const main = entryMetaById.get(entry.entry_id)?.main;
         if (!main) {
           return <Text type="warning">没有预览结果（可能缺少作品信息）</Text>;
         }
@@ -1417,8 +1242,7 @@ export default function TemplatePage({
       title: "字幕",
       width: 92,
       render: (_, entry) => {
-        const rows = rowsByEntry.get(entry.entry_id) ?? [];
-        const count = rows.filter((row) => row.category === "subtitle").length;
+        const count = entryMetaById.get(entry.entry_id)?.subtitleCount ?? 0;
         return count ? <Tag color="cyan">{count} 个（跟随）</Tag> : <Text type="secondary">-</Text>;
       },
     },
@@ -1426,8 +1250,7 @@ export default function TemplatePage({
       title: "状态",
       width: 100,
       render: (_, entry) => {
-        const rows = rowsByEntry.get(entry.entry_id) ?? [];
-        const main = rows.find((row) => row.category === "video") ?? rows[0];
+        const main = entryMetaById.get(entry.entry_id)?.main;
         const meta = STATUS_TAGS[main?.status ?? "error"] ?? STATUS_TAGS.error;
         return <Tag color={meta.color}>{meta.label}</Tag>;
       },
@@ -1435,8 +1258,7 @@ export default function TemplatePage({
     {
       title: "提示",
       render: (_, entry) => {
-        const rows = rowsByEntry.get(entry.entry_id) ?? [];
-        const main = rows.find((row) => row.category === "video") ?? rows[0];
+        const main = entryMetaById.get(entry.entry_id)?.main;
         const messages = [...(main?.messages ?? [])];
         if (entry.result?.message && entry.result.status !== "done") {
           messages.push(entry.result.message);
@@ -1449,6 +1271,10 @@ export default function TemplatePage({
       },
     },
   ];
+
+  if (!namingPresets.length) {
+    return <Empty description="还没有命名预设，请检查后端是否正常" />;
+  }
 
   return (
     <PageSections
@@ -1587,239 +1413,10 @@ export default function TemplatePage({
               />
             )}
 
-            <Divider style={{ margin: "16px 0 4px" }}>
-              <Text type="secondary" style={{ fontSize: 12 }}>
-                命名选项（随命名预设保存）
-              </Text>
-            </Divider>
-            <Space direction="vertical" size={10} style={{ width: "100%" }}>
-              <Space wrap>
-                <Text type="secondary" style={{ width: 170 }}>
-                  特典目录叫什么（Season 00）
-                </Text>
-                <Input
-                  key={`specials-${String(configValues["naming.specials_dir"])}`}
-                  style={{ width: 220 }}
-                  defaultValue={String(configValues["naming.specials_dir"] ?? "Season 00")}
-                  onBlur={(event) =>
-                    updateConfig({ "naming.specials_dir": event.target.value })
-                  }
-                  onPressEnter={(event) => (event.target as HTMLInputElement).blur()}
-                />
-                <Text type="secondary" style={{ fontSize: 12 }}>
-                  默认 Season 00，主流媒体库推荐
-                </Text>
-              </Space>
-              <Checkbox
-                checked={Boolean(configValues["naming.preserve_structure"])}
-                onChange={(event) =>
-                  updateConfig({ "naming.preserve_structure": event.target.checked })
-                }
-              >
-                保留原目录结构（只重命名文件，不生成作品和季目录）
-              </Checkbox>
-              <Space wrap>
-                <Text type="secondary" style={{ width: 170 }}>
-                  电影目录布局
-                </Text>
-                <Select
-                  style={{ width: 220 }}
-                  value={String(configValues["naming.movie_layout"] ?? "folder")}
-                  onChange={(value) => updateConfig({ "naming.movie_layout": value })}
-                  options={[
-                    { value: "folder", label: "放在作品文件夹内" },
-                    { value: "special", label: "放进特典季目录" },
-                  ]}
-                />
-              </Space>
-              <Space wrap>
-                <Text type="secondary" style={{ width: 170 }}>
-                  特典视频
-                </Text>
-                <Select
-                  style={{ width: 360 }}
-                  value={String(configValues["execution.special_video_policy"] ?? "root")}
-                  onChange={(value) =>
-                    updateConfig({ "execution.special_video_policy": value })
-                  }
-                  options={[
-                    { value: "root", label: "整目录带走（内部不改名）" },
-                    { value: "season", label: "进 Season 00 按特典模板改名" },
-                  ]}
-                />
-              </Space>
-
-              <Collapse
-                ghost
-                size="small"
-                items={[
-                  {
-                    key: "more-naming",
-                    label: <Text type="secondary">更多命名选项 ▾</Text>,
-                    children: (
-                      <Space direction="vertical" size={8} style={{ width: "100%" }}>
-                        <Space wrap>
-                          <Text type="secondary" style={{ width: 170 }}>
-                            字幕处理方式
-                          </Text>
-                          <Select
-                            style={{ width: 220 }}
-                            value={String(configValues["naming.subtitle_mode"] ?? "follow")}
-                            onChange={(value) =>
-                              updateConfig({ "naming.subtitle_mode": value })
-                            }
-                            options={[
-                              { value: "follow", label: "跟随视频重命名（保留语言后缀）" },
-                              { value: "keep", label: "保持原字幕文件名" },
-                            ]}
-                          />
-                        </Space>
-                        <Space wrap>
-                          <Text type="secondary" style={{ width: 170 }}>
-                            自动补全扩展名
-                          </Text>
-                          <Checkbox
-                            checked={Boolean(configValues["naming.auto_append_ext"])}
-                            onChange={(event) =>
-                              updateConfig({ "naming.auto_append_ext": event.target.checked })
-                            }
-                          >
-                            模板没写 {"{ext}"} 时自动补上原扩展名
-                          </Checkbox>
-                        </Space>
-                        <Space wrap>
-                          <Text type="secondary" style={{ width: 170 }}>
-                            文件名最大字节数
-                          </Text>
-                          <InputNumber
-                            key={`bytes-${String(configValues["naming.max_filename_bytes"])}`}
-                            min={32}
-                            max={255}
-                            defaultValue={Number(configValues["naming.max_filename_bytes"] ?? 240)}
-                            onBlur={(event) => {
-                              const value = Number((event.target as HTMLInputElement).value);
-                              if (Number.isFinite(value) && value > 0) {
-                                updateConfig({ "naming.max_filename_bytes": value });
-                              }
-                            }}
-                          />
-                        </Space>
-                        <Space wrap>
-                          <Text type="secondary" style={{ width: 170 }}>
-                            强制移除字符
-                          </Text>
-                          <Input
-                            key={`forbidden-${String(configValues["naming.forbidden_chars"])}`}
-                            style={{ width: 260 }}
-                            defaultValue={String(configValues["naming.forbidden_chars"] ?? "")}
-                            onBlur={(event) =>
-                              updateConfig({ "naming.forbidden_chars": event.target.value })
-                            }
-                            onPressEnter={(event) => (event.target as HTMLInputElement).blur()}
-                          />
-                          <Text type="secondary" style={{ fontSize: 12 }}>
-                            默认 &lt;&gt;:&quot;/\\|?*
-                          </Text>
-                        </Space>
-                        <Space wrap>
-                          <Text type="secondary" style={{ width: 170 }}>
-                            撞名素材文件夹命名格式
-                          </Text>
-                          <Input
-                            key={`suffix-${String(configValues["naming.special_folder_suffix"])}`}
-                            style={{ width: 260 }}
-                            defaultValue={String(
-                              configValues["naming.special_folder_suffix"] ?? "{name} {source_season}",
-                            )}
-                            onBlur={(event) =>
-                              updateConfig({ "naming.special_folder_suffix": event.target.value })
-                            }
-                            onPressEnter={(event) => (event.target as HTMLInputElement).blur()}
-                          />
-                        </Space>
-                        <Space wrap>
-                          <Text type="secondary" style={{ width: 170 }}>
-                            默认季号
-                          </Text>
-                          <InputNumber
-                            key={`season-${String(configValues["parse.default_season"])}`}
-                            min={0}
-                            max={99}
-                            defaultValue={Number(configValues["parse.default_season"] ?? 1)}
-                            onBlur={(event) => {
-                              const value = Number((event.target as HTMLInputElement).value);
-                              if (Number.isFinite(value) && value >= 0) {
-                                updateConfig({ "parse.default_season": value });
-                              }
-                            }}
-                          />
-                          <Text type="secondary" style={{ fontSize: 12 }}>
-                            认不出季信息时用这个
-                          </Text>
-                        </Space>
-                        <Space wrap>
-                          <Text type="secondary" style={{ width: 170 }}>
-                            特典归入第 0 季
-                          </Text>
-                          <Checkbox
-                            checked={Boolean(configValues["parse.special_season_zero"])}
-                            onChange={(event) =>
-                              updateConfig({ "parse.special_season_zero": event.target.checked })
-                            }
-                          >
-                            特典按 Season 0 处理，便于媒体库识别
-                          </Checkbox>
-                        </Space>
-                        <Space wrap>
-                          <Text type="secondary" style={{ width: 170 }}>
-                            OVA 处理方式
-                          </Text>
-                          <Select
-                            style={{ width: 260 }}
-                            value={String(configValues["parse.ova_policy"] ?? "move")}
-                            onChange={(value) => updateConfig({ "parse.ova_policy": value })}
-                            options={[
-                              { value: "move", label: "归到 Season 00 随路径模板移动" },
-                              { value: "ignore", label: "原地跳过并写忽略标记" },
-                            ]}
-                          />
-                        </Space>
-                        <Space wrap>
-                          <Text type="secondary" style={{ width: 170 }}>
-                            多季同名素材文件夹
-                          </Text>
-                          <Select
-                            style={{ width: 260 }}
-                            value={String(
-                              configValues["execution.special_folder_conflict"] ?? "season",
-                            )}
-                            onChange={(value) =>
-                              updateConfig({ "execution.special_folder_conflict": value })
-                            }
-                            options={[
-                              { value: "season", label: "加季号区分（推荐）" },
-                              { value: "merge", label: "合并进同一个文件夹" },
-                            ]}
-                          />
-                        </Space>
-                      </Space>
-                    ),
-                  },
-                ]}
-              />
-
-              <Text type="secondary" style={{ fontSize: 12 }}>
-                {Boolean(configValues["naming.preserve_structure"])
-                  ? "当前结构：目标目录 / 源目录的相对结构 / 新文件名"
-                  : `当前结构：目标目录 / 作品 (年份) / Season xx（特典用 ${String(
-                      configValues["naming.specials_dir"] ?? "Season 00",
-                    )}）`}
-              </Text>
-              <Text type="secondary" style={{ fontSize: 12 }}>
-                这里的改动会立刻生效；点上方「保存」后会连同当前值写回这份命名预设，
-                「和预设一致 / 已修改」只算模板和这些命名选项，不算工作流设置。
-              </Text>
-            </Space>
+            <NamingOptionsPanel
+              configValues={configValues}
+              onUpdateConfig={(patch) => void updateConfig(patch)}
+            />
           </Card>
         </Col>
         <Col xs={24} lg={9}>
@@ -1903,133 +1500,12 @@ export default function TemplatePage({
         </Space>
 
         {preview?.duplicates && preview.duplicates.length > 0 && (
-          <Card
-            size="small"
-            title={`重复集提示（${preview.duplicates.length} 组）`}
-            style={{ marginBottom: 12, borderColor: "#ff4d4f" }}
-          >
-            <Space direction="vertical" size={12} style={{ width: "100%" }}>
-              <Text type="secondary" style={{ fontSize: 12 }}>
-                同一个作品、同一季、同一集出现多个文件。勾选后选择「排除勾选的」或「只保留勾选的」；
-                如果只是同集多版本想分别保留，选「全部保留」并在模板里加入能区分的变量（例如 {"{version}、{resolution}"}）。
-                未处理时这组会阻止执行，不会自动当成两集，也不会静默覆盖。
-              </Text>
-              {preview.duplicates.map((group) => {
-                const checked = duplicateChecked[group.key] ?? [];
-                return (
-                  <Card
-                    key={group.key}
-                    size="small"
-                    type="inner"
-                    title={
-                      <Space wrap>
-                        <Text strong>
-                          {group.title}
-                          {group.year ? `（${group.year}）` : ""}
-                        </Text>
-                        <Tag color="red">
-                          S{String(group.season).padStart(2, "0")}E
-                          {String(group.episode).padStart(2, "0")}
-                        </Tag>
-                        <Tag color={group.kind === "parse_error" ? "orange" : "volcano"}>
-                          {group.kind_label}
-                        </Tag>
-                        {group.decision ? (
-                          <Tag color="green">
-                            已选择：
-                            {group.decision.action === "keep_all"
-                              ? "全部保留"
-                              : group.decision.action === "exclude"
-                                ? "排除勾选项"
-                                : "只保留勾选项"}
-                          </Tag>
-                        ) : (
-                          <Tag color="red">未处理（会阻止执行）</Tag>
-                        )}
-                      </Space>
-                    }
-                    extra={
-                      group.decision && (
-                        <Button size="small" onClick={() => decideDuplicate(group.key, "reset")}>
-                          重新选择
-                        </Button>
-                      )
-                    }
-                  >
-                    <Space direction="vertical" size={8} style={{ width: "100%" }}>
-                      <Text type="secondary">{group.reason}</Text>
-                      {(group.kind === "multi_version" || group.kind === "multi_source") && (
-                        <Alert
-                          type="info"
-                          showIcon
-                          message={
-                            group.kind === "multi_version"
-                              ? "这可能是同一集的不同版本（例如画质不同），建议在正片模板里加入 {resolution} 或 {group}，让它们生成不同的名字。"
-                              : "这些文件可能来自不同来源或不同发布组，建议在正片模板里加入 {group} 或 {resolution} 来区分。"
-                          }
-                          description="点下面的按钮会把变量加到正片模板末尾（只改当前草稿，不会自动保存）并立即重新生成预览。如果预览还提示「重复集」，再点这组里的「全部保留（我自己在模板里区分）」让它放行。"
-                          action={
-                            <Space direction="vertical">
-                              <Button size="small" onClick={() => addTemplateVariable(group, "resolution")}>
-                                加入 {"{resolution}"}
-                              </Button>
-                              <Button size="small" onClick={() => addTemplateVariable(group, "group")}>
-                                加入 {"{group}"}
-                              </Button>
-                            </Space>
-                          }
-                        />
-                      )}
-                      {group.files.map((file) => (
-                        <Checkbox
-                          key={file.file_id}
-                          checked={checked.includes(file.file_id) || file.excluded}
-                          disabled={Boolean(group.decision) && file.excluded}
-                          onChange={(event) => {
-                            const next = event.target.checked
-                              ? [...checked, file.file_id]
-                              : checked.filter((id) => id !== file.file_id);
-                            setDuplicateChecked((prev) => ({ ...prev, [group.key]: next }));
-                          }}
-                        >
-                          <span className="preview-name">{file.filename}</span>
-                          <span className="path-text" style={{ marginLeft: 8 }}>
-                            {file.rel_path}
-                          </span>
-                          {file.version && <Tag style={{ marginLeft: 8 }}>v{file.version}</Tag>}
-                          {file.resolution && <Tag style={{ marginLeft: 8 }}>{file.resolution}</Tag>}
-                          {file.excluded && <Tag color="default" style={{ marginLeft: 8 }}>已排除</Tag>}
-                        </Checkbox>
-                      ))}
-                      <Space wrap>
-                        <Button
-                          size="small"
-                          disabled={Boolean(group.decision)}
-                          onClick={() => decideDuplicate(group.key, "exclude")}
-                        >
-                          排除勾选的（其余保留）
-                        </Button>
-                        <Button
-                          size="small"
-                          disabled={Boolean(group.decision)}
-                          onClick={() => decideDuplicate(group.key, "keep")}
-                        >
-                          只保留勾选的（其余排除，可用于保留修正版 v2）
-                        </Button>
-                        <Button
-                          size="small"
-                          disabled={Boolean(group.decision)}
-                          onClick={() => decideDuplicate(group.key, "keep_all")}
-                        >
-                          全部保留（我自己在模板里区分）
-                        </Button>
-                      </Space>
-                    </Space>
-                  </Card>
-                );
-              })}
-            </Space>
-          </Card>
+          <DuplicatesCard
+            scanId={scan?.scan_id}
+            duplicates={preview.duplicates}
+            onDecisionSaved={() => setPreviewNonce((value) => value + 1)}
+            onAddTemplateVariable={addTemplateVariable}
+          />
         )}
 
         {viewMode === "list" ? (
@@ -2125,6 +1601,7 @@ export default function TemplatePage({
                 treeData={previewTree.treeData}
                 expandedKeys={expandedKeys}
                 onExpand={(keys) => setExpandedKeys(keys as string[])}
+                height={560}
                 selectable={false}
                 blockNode
                 showLine
@@ -2190,8 +1667,7 @@ export default function TemplatePage({
                 <Button
                   size="small"
                   type="primary"
-                  loading={conflictLoading}
-                  onClick={() => void openConflicts(progress.operation_id)}
+                  onClick={() => openConflicts(progress.operation_id)}
                 >
                   处理冲突（{progress.conflict}）
                 </Button>
@@ -2406,368 +1882,22 @@ export default function TemplatePage({
         />
       </Modal>
 
-      <Modal
-        title={conflictView ? `处理冲突（共 ${conflictView.total} 项）` : "处理冲突"}
-        open={!!conflictView}
-        width={1060}
-        maskClosable={false}
-        onCancel={() => setConflictView(null)}
-        footer={[
-          <Button key="later" onClick={() => setConflictView(null)}>
-            稍后处理
-          </Button>,
-          <Button key="go" type="primary" loading={conflictLoading} onClick={submitConflicts}>
-            开始处理
-          </Button>,
-        ]}
-      >
-        {conflictView && (
-          <Space direction="vertical" size={16} style={{ width: "100%" }}>
-            <Alert
-              type="warning"
-              showIcon
-              message="先选好处理方式再点「开始处理」。直接关闭不会执行任何覆盖，任务会停在「待处理冲突」。"
-              description="同名项指相对位置和名字都相同；文件名按 Windows 习惯不区分大小写。已有作品文件夹、Season 文件夹正常复用，不算冲突。"
-            />
-            {conflictView.groups.map((group) => {
-              const groupFiles = conflictView.files.filter(
-                (item) => String(item.group_id ?? "") === group.id,
-              );
-              const groupFolders = conflictView.folders.filter(
-                (item) => String(item.group_id ?? "") === group.id,
-              );
-              if (!groupFiles.length && !groupFolders.length) return null;
-              return (
-                <Card
-                  key={group.id || "root"}
-                  size="small"
-                  title={`目录组：${group.name || "未命名"}`}
-                >
-                  {groupFiles.length > 0 && (
-                    <Space direction="vertical" size={8} style={{ width: "100%" }}>
-                      <Space wrap>
-                        <Text strong>文件冲突（{groupFiles.length}）</Text>
-                        <Text type="secondary">
-                          批量按钮只作用于本组勾选项；没勾选时作用于本组全部文件冲突
-                        </Text>
-                      </Space>
-                      <Space wrap>
-                        {FILE_ACTION_OPTIONS.map((option) => (
-                          <Button
-                            size="small"
-                            key={option.value}
-                            onClick={() => applyConflictAction(groupFiles, option.value)}
-                          >
-                            本组文件统一：{option.label}
-                          </Button>
-                        ))}
-                      </Space>
-                      <Table
-                        size="small"
-                        rowKey="seq"
-                        pagination={groupFiles.length > 8 ? { pageSize: 8, size: "small" } : false}
-                        dataSource={groupFiles}
-                        columns={[
-                          {
-                            title: "",
-                            width: 40,
-                            render: (_, item) => (
-                              <Checkbox
-                                checked={conflictChecked.includes(item.seq)}
-                                onChange={(event) =>
-                                  toggleConflictCheck(item.seq, event.target.checked)
-                                }
-                              />
-                            ),
-                          },
-                          {
-                            title: "源文件",
-                            render: (_, item) => (
-                              <div>
-                                <div className="preview-name">{basename(item.original_path)}</div>
-                                <div className="path-text">{item.original_path}</div>
-                              </div>
-                            ),
-                          },
-                          {
-                            title: "目标（已存在）",
-                            render: (_, item) => <div className="path-text">{item.target_path}</div>,
-                          },
-                          {
-                            title: "处理方式",
-                            width: 170,
-                            render: (_, item) => (
-                              <Select
-                                size="small"
-                                style={{ width: 156 }}
-                                value={conflictChoices[item.seq] ?? "skip"}
-                                options={FILE_ACTION_OPTIONS}
-                                onChange={(value: ConflictAction) =>
-                                  setConflictChoices((prev) => ({ ...prev, [item.seq]: value }))
-                                }
-                              />
-                            ),
-                          },
-                        ]}
-                      />
-                    </Space>
-                  )}
+      <ConflictModal
+        operationId={conflictOpId}
+        onClose={closeConflicts}
+        onResolved={handleConflictResolved}
+      />
 
-                  {groupFolders.length > 0 && (
-                    <Space
-                      direction="vertical"
-                      size={8}
-                      style={{ width: "100%", marginTop: groupFiles.length ? 12 : 0 }}
-                    >
-                      <Space wrap>
-                        <Text strong>文件夹冲突（{groupFolders.length}）</Text>
-                        <Text type="secondary">
-                          「整体」会替换整个目标文件夹；「合并」只把内容搬进去，目标文件夹保留
-                        </Text>
-                      </Space>
-                      <Space wrap>
-                        {FOLDER_ACTION_OPTIONS.map((option) => (
-                          <Button
-                            size="small"
-                            key={option.value}
-                            onClick={() => applyConflictAction(groupFolders, option.value)}
-                          >
-                            本组文件夹统一：{option.label}
-                          </Button>
-                        ))}
-                      </Space>
-                      <Table
-                        size="small"
-                        rowKey="seq"
-                        pagination={
-                          groupFolders.length > 8 ? { pageSize: 8, size: "small" } : false
-                        }
-                        dataSource={groupFolders}
-                        columns={[
-                          {
-                            title: "",
-                            width: 40,
-                            render: (_, item) => (
-                              <Checkbox
-                                checked={conflictChecked.includes(item.seq)}
-                                onChange={(event) =>
-                                  toggleConflictCheck(item.seq, event.target.checked)
-                                }
-                              />
-                            ),
-                          },
-                          {
-                            title: "源文件夹",
-                            render: (_, item) => (
-                              <div>
-                                <div className="preview-name">{basename(item.original_path)}</div>
-                                <div className="path-text">{item.original_path}</div>
-                              </div>
-                            ),
-                          },
-                          {
-                            title: "目标（已存在）",
-                            render: (_, item) => <div className="path-text">{item.target_path}</div>,
-                          },
-                          {
-                            title: "处理方式",
-                            width: 220,
-                            render: (_, item) => (
-                              <Select
-                                size="small"
-                                style={{ width: 206 }}
-                                value={conflictChoices[item.seq] ?? "skip"}
-                                options={FOLDER_ACTION_OPTIONS}
-                                onChange={(value: ConflictAction) =>
-                                  setConflictChoices((prev) => ({ ...prev, [item.seq]: value }))
-                                }
-                              />
-                            ),
-                          },
-                        ]}
-                      />
-                    </Space>
-                  )}
-                </Card>
-              );
-            })}
-          </Space>
-        )}
-      </Modal>
-
-      <Modal
-        title="覆盖会永久删除目标内容，撤销无法恢复"
-        open={!!overwriteConfirm}
-        onCancel={() => setOverwriteConfirm(null)}
-        okText="确认覆盖"
-        okButtonProps={{ danger: true, loading: conflictLoading }}
-        onOk={() => overwriteConfirm && void doResolve(overwriteConfirm.choices, true)}
-      >
-        {overwriteConfirm && (
-          <Space direction="vertical" size={10} style={{ width: "100%" }}>
-            <Alert
-              type="error"
-              showIcon
-              message={`本次会永久删除 ${overwriteConfirm.targets.length} 处目标内容`}
-              description="删除后即使点「撤销」，这些被删掉的原内容也无法恢复。请确认这些目标确实是不需要的旧文件。"
-            />
-            {overwriteConfirm.folderOverwrite && (
-              <Alert
-                type="error"
-                showIcon
-                message="其中包含「整个文件夹覆盖」"
-                description="会删除整个目标文件夹以及它里面的全部内容，只保留你这次搬过去的新文件夹。"
-              />
-            )}
-            <div style={{ maxHeight: 200, overflow: "auto" }}>
-              {overwriteConfirm.targets.slice(0, 30).map((item) => (
-                <div key={item.seq} className="path-text">
-                  {item.target_path}
-                </div>
-              ))}
-              {overwriteConfirm.targets.length > 30 && (
-                <div className="path-text">……还有 {overwriteConfirm.targets.length - 30} 处</div>
-              )}
-            </div>
-          </Space>
-        )}
-      </Modal>
-
-      <Modal
-        title="自动执行授权"
+      <AutoExecuteModal
         open={autoOpen}
-        width={680}
-        onCancel={() => setAutoOpen(false)}
-        styles={{ body: { maxHeight: "calc(100vh - 260px)", overflowY: "auto", paddingRight: 8 } }}
-        footer={
-          <Space wrap>
-            <Button onClick={() => setAutoOpen(false)}>关闭</Button>
-            {autoRunId && (
-              <Button loading={autoLoading} onClick={() => void refreshAutoGate(autoRunId).catch(() => undefined)}>
-                重新检查
-              </Button>
-            )}
-            {!autoEnabled && (
-              <Button
-                type="primary"
-                onClick={() => {
-                  setAutoOpen(false);
-                  onGoSettings();
-                }}
-              >
-                去设置里打开开关
-              </Button>
-            )}
-            {autoEnabled && autoGate?.passed && (
-              <Button
-                type="primary"
-                loading={autoSubmitting}
-                disabled={!autoName.trim() || !activeChecked.length}
-                onClick={() => void confirmAutoExecute()}
-              >
-                确认授权并自动执行
-              </Button>
-            )}
-          </Space>
-        }
-      >
-        <Space direction="vertical" size={12} style={{ width: "100%" }}>
-          {!autoEnabled && (
-            <Alert
-              type="warning"
-              showIcon
-              message="自动执行开关未开启（默认关闭）"
-              description="请到「设置」页的「自动执行」卡片里打开开关并保存。打开后每次执行仍要单独授权。"
-            />
-          )}
-          <Text type="secondary">
-            门槛必须四项全绿才能授权；任何一项未通过都只显示问题，不提供授权按钮，也没有强制跳过。
-          </Text>
-          {autoLoading && <Text type="secondary">正在检查门槛...</Text>}
-          {autoGate && (
-            <>
-              <Alert
-                type={autoGate.passed ? "success" : "error"}
-                showIcon
-                message={autoGate.passed ? "四项检查全部通过" : autoGate.summary}
-                description={`检查时间：${autoGate.checked_at.replace("T", " ").slice(0, 19)}`}
-              />
-              <Space direction="vertical" size={8} style={{ width: "100%" }}>
-                {autoGate.checks.map((check) => (
-                  <div
-                    key={check.id}
-                    style={{
-                      border: "1px solid var(--ani-border, #f0f0f0)",
-                      borderRadius: 8,
-                      padding: "8px 12px",
-                    }}
-                  >
-                    <Space wrap>
-                      <Tag color={check.passed ? "green" : "red"}>
-                        {check.passed ? "通过" : "未通过"}
-                      </Tag>
-                      <Text strong>{check.label}</Text>
-                      {!check.passed && (
-                        <Button size="small" type="link" onClick={() => gateFix(check.id)}>
-                          去处理
-                        </Button>
-                      )}
-                    </Space>
-                    {!check.passed && (
-                      <div style={{ marginTop: 4 }}>
-                        <Text type="secondary" style={{ fontSize: 12 }}>
-                          {check.reason || "还有未处理的问题"}
-                        </Text>
-                        {check.issues.slice(0, 3).map((issue) => (
-                          <div key={`${issue.kind}-${issue.ref_id}`} className="path-text">
-                            {issue.title || issue.ref_id}
-                            {issue.reason ? `：${issue.reason}` : ""}
-                          </div>
-                        ))}
-                        {check.issues.length > 3 && (
-                          <Text type="secondary" style={{ fontSize: 12 }}>
-                            还有 {check.issues.length - 3} 条，去对应页面处理
-                          </Text>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                ))}
-              </Space>
-            </>
-          )}
-          {autoRisk && (
-            <Alert
-              type="warning"
-              showIcon
-              message={`授权前请确认风险（文案版本 ${autoRisk.version}）`}
-              description={autoRisk.text}
-            />
-          )}
-          {autoEnabled && autoGate?.passed && (
-            <>
-              <div>
-                <div style={{ fontWeight: 500, marginBottom: 4 }}>确认人（会写进授权记录）</div>
-                <Input
-                  value={autoName}
-                  maxLength={40}
-                  placeholder="例如：家里的 NAS 管理员"
-                  onChange={(event) => setAutoName(event.target.value)}
-                />
-              </div>
-              <Alert
-                type="info"
-                showIcon
-                message="本次授权只能使用一次"
-                description="点「确认授权并自动执行」后立即开始执行，这条授权马上失效；以后再执行必须重新授权。"
-              />
-              <Text type="secondary">
-                当前已勾选 {activeChecked.length} 个条目。
-              </Text>
-            </>
-          )}
-        </Space>
-      </Modal>
+        scan={scan}
+        draft={draft}
+        selectedEntries={selectedPreviewEntries}
+        onClose={closeAutoExecute}
+        onGoMatch={onGoMatch}
+        onGoSettings={onGoSettings}
+        onStarted={handleAutoExecuteStarted}
+      />
 
       <input
         ref={importRef}

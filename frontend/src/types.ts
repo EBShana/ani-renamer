@@ -194,6 +194,8 @@ export interface WorkflowPresetOptions {
   scraper_download_fanart: boolean;
   scraper_download_episode_thumb: boolean;
   scraper_overwrite_existing: boolean;
+  scraper_write_delay_ms: number;
+  scraper_write_concurrency: number;
 }
 
 export interface NamingPreset {
@@ -1202,6 +1204,27 @@ export interface IntegrationApiKeyStatus {
   masked: string;
 }
 
+export interface IntegrationTarget {
+  original_path: string;
+  target_path: string;
+  new_path?: string;
+  category: string;
+  status: string;
+  message?: string;
+  messages?: string[];
+  season: number | null;
+  episode: number | null;
+}
+
+export interface IntegrationWebhookStatus {
+  sent: boolean;
+  status: number;
+  error: string;
+  attempts?: number;
+  url?: string;
+  last_attempt_at?: string;
+}
+
 export interface IntegrationJob {
   id: string;
   external_ref: string;
@@ -1219,6 +1242,8 @@ export interface IntegrationJob {
   scan_id: string;
   operation_id: string;
   message: string;
+  targets?: IntegrationTarget[];
+  webhook?: IntegrationWebhookStatus | null;
   summary: {
     counts?: { done?: number; skipped?: number; failed?: number; conflict?: number };
     scrape?: {
@@ -1227,6 +1252,8 @@ export interface IntegrationJob {
       images_downloaded?: number;
       failed?: number;
     } | null;
+    targets?: IntegrationTarget[];
+    webhook?: IntegrationWebhookStatus | null;
     errors?: string[];
   };
   created_at: string;

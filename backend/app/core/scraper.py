@@ -8,7 +8,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import re
+import threading
 import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -17,7 +19,12 @@ from typing import Any, Callable
 from .executor import is_within
 from .lexicon import SPECIAL_SEASON_FOLDER_NAMES
 from .preview_helpers import _season_override_for
-from .throttle import item_delay_ms as configured_item_delay_ms, sleep_jitter_ms
+from .throttle import (
+    item_delay_ms as configured_item_delay_ms,
+    scraper_write_concurrency as configured_write_concurrency,
+    scraper_write_delay_ms as configured_write_delay_ms,
+    sleep_jitter_ms,
+)
 from .metadata import (
     MetadataError,
     download_binary,
@@ -44,6 +51,31 @@ DEFAULT_FIELD_SOURCES: dict[str, str] = {
 }
 _SEASON_DIR_RE = re.compile(r"^(?:season\s*\d+|s\d{1,2}|specials?)$", re.IGNORECASE)
 _HAS_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+
+
+class _WriteGate:
+    """动态并发上限闸门：限制全局同时落盘的刮削写入数，防止并发入库打爆云盘挂载。"""
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition()
+        self._active = 0
+
+    @contextlib.contextmanager
+    def slot(self, limit: int):
+        cap = max(1, int(limit or 1))
+        with self._cond:
+            while self._active >= cap:
+                self._cond.wait()
+            self._active += 1
+        try:
+            yield
+        finally:
+            with self._cond:
+                self._active = max(0, self._active - 1)
+                self._cond.notify_all()
+
+
+_SCRAPE_WRITE_GATE = _WriteGate()
 
 
 def normalize_metadata_source(value: object) -> str:
@@ -176,7 +208,47 @@ def merge_metadata(
     if tmdb_meta is None and bgm_meta is None:
         return {}
     if tmdb_meta is None:
-        return dict(bgm_meta or {})
+        # 纯 Bangumi 兜底模式：同样应用 season_for_bgm 单集映射与季海报信息，确保冷门 OVA/SP 能完整重命名与刮削
+        b = dict(bgm_meta or {})
+        target_season = int(season_for_bgm) if season_for_bgm is not None else 1
+        mapped_eps: dict[str, dict] = {}
+        for key, ep in (b.get("episodes") or {}).items():
+            if not isinstance(ep, dict):
+                continue
+            s_str, _, e_str = str(key).partition(":")
+            try:
+                s_num = int(s_str)
+                e_num = int(e_str)
+            except ValueError:
+                continue
+            mapped_s = 0 if s_num == 0 else target_season
+            mapped_eps[f"{mapped_s}:{e_num}"] = {**ep, "season": mapped_s, "episode": e_num}
+        bgm_poster = str(b.get("poster_url") or "").strip()
+        raw_seasons = [dict(item) for item in (b.get("seasons") or []) if isinstance(item, dict)]
+        if raw_seasons:
+            seasons = [
+                {
+                    **item,
+                    "season_number": target_season if int(item.get("season_number") or 1) != 0 else 0,
+                    "poster_url": str(item.get("poster_url") or bgm_poster),
+                }
+                for item in raw_seasons
+            ]
+        else:
+            seasons = [
+                {
+                    "season_number": target_season,
+                    "name": str(b.get("name") or b.get("original_name") or ""),
+                    "episode_count": len(mapped_eps),
+                    "poster_url": bgm_poster,
+                }
+            ]
+        return {
+            **b,
+            "tmdb_id": None,
+            "seasons": seasons,
+            "episodes": mapped_eps,
+        }
     if bgm_meta is None:
         return dict(tmdb_meta)
 
@@ -421,6 +493,9 @@ def render_episode_nfo(
     if meta.get("tmdb_id"):
         el = ET.SubElement(root, "uniqueid", {"type": "tmdb", "default": "true"})
         el.text = f"{meta['tmdb_id']}:S{season:02d}E{episode:02d}"
+    elif meta.get("bangumi_id"):
+        el = ET.SubElement(root, "uniqueid", {"type": "bangumi", "default": "true"})
+        el.text = f"{meta['bangumi_id']}:S{season:02d}E{episode:02d}"
     return _serialize_xml(root)
 
 
@@ -447,14 +522,21 @@ def _write_text_if_needed(
     content: str,
     overwrite: bool,
     boundary: Path | None,
+    write_concurrency: int = 1,
+    write_delay_ms: int = 0,
 ) -> tuple[str, str]:
     if boundary is not None and not is_within(path, boundary):
         return "failed", f"刮削写入越界：{path}"
     if path.exists() and not overwrite:
         return "skipped", ""
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content, encoding="utf-8")
+        with _SCRAPE_WRITE_GATE.slot(write_concurrency):
+            if path.exists() and not overwrite:
+                return "skipped", ""
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, encoding="utf-8")
+            if write_delay_ms > 0:
+                sleep_jitter_ms(write_delay_ms)
         return "written", ""
     except OSError as exc:
         return "failed", f"写入 {path.name} 失败：{exc}"
@@ -466,6 +548,8 @@ def _download_image_if_needed(
     overwrite: bool,
     boundary: Path | None,
     downloader: Callable[[str], bytes],
+    write_concurrency: int = 1,
+    write_delay_ms: int = 0,
 ) -> tuple[str, str]:
     if not url:
         return "skipped", ""
@@ -475,8 +559,13 @@ def _download_image_if_needed(
         return "skipped", ""
     try:
         data = downloader(url)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(data)
+        with _SCRAPE_WRITE_GATE.slot(write_concurrency):
+            if path.exists() and not overwrite:
+                return "skipped", ""
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+            if write_delay_ms > 0:
+                sleep_jitter_ms(write_delay_ms)
         return "written", ""
     except (MetadataError, OSError) as exc:
         return "failed", f"下载 {path.name} 失败：{exc}"
@@ -498,7 +587,11 @@ def scrape_work(
     dl_season_poster = bool(settings.get("scraper.download_season_poster", True))
     dl_ep_thumb = bool(settings.get("scraper.download_episode_thumb", True))
     overwrite = bool(settings.get("scraper.overwrite_existing", False))
-    per_write_delay = configured_item_delay_ms(settings)
+    explicit_write_delay = configured_write_delay_ms(settings)
+    per_write_delay = (
+        explicit_write_delay if explicit_write_delay > 0 else configured_item_delay_ms(settings)
+    )
+    write_concurrency = configured_write_concurrency(settings)
     media_type = str(meta.get("media_type") or "tv")
 
     stats = {
@@ -517,8 +610,6 @@ def scrape_work(
                 stats["nfo_written"] += 1
             else:
                 stats["images_downloaded"] += 1
-            if per_write_delay > 0:
-                sleep_jitter_ms(per_write_delay)
         elif status == "skipped":
             stats["skipped"] += 1
         else:
@@ -533,12 +624,16 @@ def scrape_work(
 
     if dl_poster and meta.get("poster_url"):
         p = show_root / "poster.jpg"
-        st, err = _download_image_if_needed(p, str(meta["poster_url"]), overwrite, boundary, downloader)
+        st, err = _download_image_if_needed(
+            p, str(meta["poster_url"]), overwrite, boundary, downloader, write_concurrency, per_write_delay
+        )
         record("image", p, st, err)
 
     if dl_fanart and meta.get("fanart_url"):
         p = show_root / "fanart.jpg"
-        st, err = _download_image_if_needed(p, str(meta["fanart_url"]), overwrite, boundary, downloader)
+        st, err = _download_image_if_needed(
+            p, str(meta["fanart_url"]), overwrite, boundary, downloader, write_concurrency, per_write_delay
+        )
         record("image", p, st, err)
 
     if media_type == "movie":
@@ -548,18 +643,24 @@ def scrape_work(
             for entry in video_entries:
                 vpath = Path(str(entry["target_path"]))
                 nfo_path = vpath.with_suffix(".nfo")
-                st, err = _write_text_if_needed(nfo_path, nfo_xml, overwrite, boundary)
+                st, err = _write_text_if_needed(
+                    nfo_path, nfo_xml, overwrite, boundary, write_concurrency, per_write_delay
+                )
                 record("nfo", nfo_path, st, err)
             if not video_entries:
                 nfo_path = show_root / "movie.nfo"
-                st, err = _write_text_if_needed(nfo_path, nfo_xml, overwrite, boundary)
+                st, err = _write_text_if_needed(
+                    nfo_path, nfo_xml, overwrite, boundary, write_concurrency, per_write_delay
+                )
                 record("nfo", nfo_path, st, err)
         return stats
 
     # TV 剧集：tvshow.nfo + 季海报 + 每集 .nfo + 单集剧照
     if write_nfo:
         tv_nfo = show_root / "tvshow.nfo"
-        st, err = _write_text_if_needed(tv_nfo, render_tvshow_nfo(meta), overwrite, boundary)
+        st, err = _write_text_if_needed(
+            tv_nfo, render_tvshow_nfo(meta), overwrite, boundary, write_concurrency, per_write_delay
+        )
         record("nfo", tv_nfo, st, err)
 
     season_posters: dict[int, str] = {}
@@ -586,12 +687,20 @@ def scrape_work(
             nfo_path = vpath.with_suffix(".nfo")
             fallback = str(entry.get("ep_title") or "")
             xml = render_episode_nfo(meta, season_int, ep_int, ep_meta, fallback)
-            st, err = _write_text_if_needed(nfo_path, xml, overwrite, boundary)
+            st, err = _write_text_if_needed(
+                nfo_path, xml, overwrite, boundary, write_concurrency, per_write_delay
+            )
             record("nfo", nfo_path, st, err)
         if dl_ep_thumb and isinstance(ep_meta, dict) and ep_meta.get("still_url"):
             thumb_path = vpath.with_name(f"{vpath.stem}-thumb.jpg")
             st, err = _download_image_if_needed(
-                thumb_path, str(ep_meta["still_url"]), overwrite, boundary, downloader
+                thumb_path,
+                str(ep_meta["still_url"]),
+                overwrite,
+                boundary,
+                downloader,
+                write_concurrency,
+                per_write_delay,
             )
             record("image", thumb_path, st, err)
 
@@ -606,7 +715,9 @@ def scrape_work(
                 else f"season{season_int:02d}-poster.jpg"
             )
             p = show_root / fname
-            st, err = _download_image_if_needed(p, url, overwrite, boundary, downloader)
+            st, err = _download_image_if_needed(
+                p, url, overwrite, boundary, downloader, write_concurrency, per_write_delay
+            )
             record("image", p, st, err)
 
     return stats
@@ -637,25 +748,36 @@ def fetch_merged_metadata(
         if not media_type:
             media_type = str(bgm_meta.get("media_type") or "tv")
 
+    explicit_tmdb = bool(tmdb_id)
     resolved_tmdb_id = int(tmdb_id) if tmdb_id else None
     resolved_media_type = media_type or "tv"
 
-    # 只传了 Bangumi ID 时，如果需要 TMDB 字段或图片且配置了 API Key，尝试自动映射 TMDB
+    # 只传了 Bangumi ID 时，如果需要 TMDB 字段或图片且配置了 API Key，尝试自动映射 TMDB（未命中或异常均安全回退纯 Bangumi）
     if not resolved_tmdb_id and bgm_meta is not None and api_key and wants_tmdb:
-        mapped = resolve_tmdb_from_bangumi(bgm_meta, api_key, language)
+        try:
+            mapped = resolve_tmdb_from_bangumi(bgm_meta, api_key, language)
+        except MetadataError:
+            mapped = None
         if mapped is not None:
             resolved_tmdb_id = int(mapped["id"])
             resolved_media_type = str(mapped.get("media_type") or resolved_media_type)
 
     tmdb_meta: dict | None = None
     if resolved_tmdb_id and api_key:
-        if resolved_media_type == "movie":
-            tmdb_meta = fetch_movie_full(resolved_tmdb_id, api_key, language)
-        else:
-            tmdb_meta = fetch_tv_full(resolved_tmdb_id, api_key, language, seasons or [1])
-        tmdb_meta = resolve_display_name(
-            tmdb_meta, api_key, name_language_order(settings), language
-        )
+        try:
+            if resolved_media_type == "movie":
+                tmdb_meta = fetch_movie_full(resolved_tmdb_id, api_key, language)
+            else:
+                tmdb_meta = fetch_tv_full(resolved_tmdb_id, api_key, language, seasons or [1])
+            tmdb_meta = resolve_display_name(
+                tmdb_meta, api_key, name_language_order(settings), language
+            )
+        except MetadataError:
+            # 纯 bangumi_id 模式自动反查到的 TMDB 详情拉取失败时，降级为纯 Bangumi 元数据，不让整次入库 400 失败
+            if explicit_tmdb or bgm_meta is None:
+                raise
+            tmdb_meta = None
+            resolved_tmdb_id = None
 
     # 只匹配了 TMDB 时，如果用户有任意字段选了 Bangumi，尝试自动反查 Bangumi 补齐（查不到静默回退）
     if bgm_meta is None and tmdb_meta is not None and wants_bangumi:

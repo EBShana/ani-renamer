@@ -11,10 +11,14 @@
 
 from __future__ import annotations
 
+import errno
 import json
+import os
 import threading
+import time
 import urllib.error
 import urllib.request
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
@@ -35,8 +39,8 @@ from ..store import (
 from .executor import (
     DirIndex,
     build_group_map,
-    cleanup_done_sources,
     execute_item,
+    is_within,
     normalize_policy,
     normalize_transfer_mode,
 )
@@ -178,11 +182,18 @@ def _bind_scan_to_metadata(
         }
         row["match"] = dict(match_info)
         fields["series"] = title
+        fields["media_type"] = media_type
+        if tmdb_id:
+            fields["tmdb_id"] = str(tmdb_id)
+        if bgm_id:
+            fields["bangumi_id"] = str(bgm_id)
         if year:
             fields["year"] = int(year)
 
         if media_type == "movie" and row.get("kind") != "special":
             row["kind"] = "movie"
+            row["season"] = None
+            row["episode"] = None
             fields["season"] = None
             fields["episode"] = None
             if meta.get("premiered") or meta.get("release_date"):
@@ -194,10 +205,15 @@ def _bind_scan_to_metadata(
         if row.get("kind") == "episode":
             if forced_season is not None:
                 fields["season"] = int(forced_season)
+                row["season"] = int(forced_season)
             elif _to_int(fields.get("season")) is None:
                 fields["season"] = 1
+                row["season"] = 1
+            else:
+                row["season"] = _to_int(fields.get("season"))
         elif row.get("kind") == "special" and _to_int(fields.get("season")) is None:
             fields["season"] = 0
+            row["season"] = 0
 
         season_int = _to_int(fields.get("season"))
         ep_int = _to_int(fields.get("episode"))
@@ -224,6 +240,138 @@ def _bind_scan_to_metadata(
             }
 
 
+DEFAULT_WEBHOOK_RETRY_DELAYS: tuple[float, ...] = (2.0, 5.0, 15.0)
+_TRANSIENT_RMDIR_ERRNOS = frozenset(
+    code
+    for code in (
+        getattr(errno, "EBUSY", None),
+        getattr(errno, "EAGAIN", None),
+        getattr(errno, "ENOTEMPTY", None),
+        getattr(errno, "EIO", None),
+    )
+    if code is not None
+)
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _extract_target_season_episode(
+    row: dict[str, Any] | None,
+    category: object,
+    final_media_type: str,
+) -> tuple[int | None, int | None]:
+    """提取目标条目的数字季号与集号；剧场版或非视频文件统一返回 (None, None)。"""
+    if str(category or "") != "video" or final_media_type == "movie" or not isinstance(row, dict):
+        return None, None
+    kind = str(row.get("kind") or "")
+    if kind == "movie":
+        return None, None
+    fields = row.get("fields") if isinstance(row.get("fields"), dict) else {}
+    season_val = _to_int(fields.get("season"))
+    episode_val = _to_int(fields.get("episode"))
+    if episode_val is None and kind == "special":
+        episode_val = _to_int(fields.get("special_no"))
+    return season_val, episode_val
+
+
+def _try_rmdir_if_empty(
+    directory: Path,
+    *,
+    low_io: bool = False,
+    delay_ms: int = 0,
+) -> bool:
+    """安全删除空目录：非空绝不删，云盘挂载权限或瞬时延迟报错吞掉不中断主流程。"""
+    try:
+        entries = os.scandir(directory)
+        try:
+            if next(entries, None) is not None:
+                return False
+        finally:
+            entries.close()
+    except OSError:
+        return False
+
+    try:
+        os.rmdir(directory)
+        if delay_ms > 0:
+            sleep_jitter_ms(delay_ms)
+        return True
+    except OSError as exc:
+        if exc.errno in _TRANSIENT_RMDIR_ERRNOS:
+            try:
+                time.sleep(0.2 if low_io else 0.05)
+                entries = os.scandir(directory)
+                try:
+                    if next(entries, None) is not None:
+                        return False
+                finally:
+                    entries.close()
+                os.rmdir(directory)
+                if delay_ms > 0:
+                    sleep_jitter_ms(delay_ms)
+                return True
+            except OSError:
+                return False
+        return False
+
+
+def _cleanup_moved_source_dirs(
+    resolved_path: Path,
+    *,
+    resolved_was_dir: bool,
+    group_source: Path,
+    media_root: Path,
+    low_io: bool = False,
+    delay_ms: int = 0,
+) -> None:
+    """move 模式下清理传入 path 下已变空的子目录（适配 115 / CloudDrive2 / OpenList 挂载盘）。
+
+    约束：
+    - 仅在传入 path 范围内清理，绝不遍历外部兄弟任务目录；
+    - 绝不删除非空目录，绝不删除 group_source 或 media_root 本身；
+    - 任何挂载盘权限/缓存延迟引起的 OSError 均静默跳过，绝不中断入库主流程。
+    """
+    try:
+        group_src_r = group_source.expanduser().resolve()
+        media_root_r = media_root.expanduser().resolve()
+    except OSError:
+        return
+
+    def _removable(candidate: Path) -> bool:
+        try:
+            cand_r = candidate.expanduser().resolve()
+        except OSError:
+            return False
+        if cand_r == group_src_r or cand_r == media_root_r:
+            return False
+        return is_within(cand_r, group_src_r) and is_within(cand_r, media_root_r)
+
+    if resolved_was_dir:
+        try:
+            if not resolved_path.is_dir():
+                return
+        except OSError:
+            return
+        try:
+            for current, _dirs, _files in os.walk(
+                resolved_path, topdown=False, onerror=lambda _err: None
+            ):
+                cand = Path(current)
+                if not _removable(cand):
+                    continue
+                _try_rmdir_if_empty(cand, low_io=low_io, delay_ms=delay_ms)
+        except OSError:
+            return
+        return
+
+    # 传入的是单文件：仅检查其直接父目录，避免误删上层公共下载根目录
+    parent = resolved_path.parent
+    if _removable(parent):
+        _try_rmdir_if_empty(parent, low_io=low_io, delay_ms=delay_ms)
+
+
 def _validate_webhook_url(url: str) -> str:
     cleaned = str(url or "").strip()
     if not cleaned:
@@ -233,28 +381,75 @@ def _validate_webhook_url(url: str) -> str:
     return cleaned
 
 
-def deliver_webhook(url: str, payload: dict[str, Any], timeout: int = 10) -> dict[str, Any]:
-    """向外部内容库管理工具发送完成回调通知（失败不抛出，记录在任务摘要里）。"""
+def deliver_webhook(
+    url: str,
+    payload: dict[str, Any],
+    timeout: int = 15,
+    retry_delays: tuple[float, ...] = DEFAULT_WEBHOOK_RETRY_DELAYS,
+    sleeper: Callable[[float], None] = time.sleep,
+) -> dict[str, Any]:
+    """向外部内容库管理工具发送完成回调通知：非 2xx 或超时自动轻量重试，并记录最终状态。"""
     target = str(url or "").strip()
     if not target:
-        return {"sent": False, "status": 0, "error": ""}
+        return {
+            "sent": False,
+            "status": 0,
+            "error": "",
+            "attempts": 0,
+            "url": "",
+            "last_attempt_at": "",
+        }
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    req = urllib.request.Request(
-        target,
-        data=body,
-        method="POST",
-        headers={
-            "Content-Type": "application/json",
-            "User-Agent": USER_AGENT,
-        },
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return {"sent": True, "status": int(getattr(resp, "status", 200)), "error": ""}
-    except urllib.error.HTTPError as exc:
-        return {"sent": False, "status": int(exc.code), "error": f"HTTP {exc.code}"}
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        return {"sent": False, "status": 0, "error": str(exc)}
+    max_attempts = 1 + len(retry_delays)
+    last_status = 0
+    last_error = ""
+    last_attempt_at = ""
+
+    for attempt in range(1, max_attempts + 1):
+        req = urllib.request.Request(
+            target,
+            data=body,
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "User-Agent": USER_AGENT,
+            },
+        )
+        last_attempt_at = _now_iso()
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                code = int(getattr(resp, "status", 200))
+                last_status = code
+                if 200 <= code < 300:
+                    return {
+                        "sent": True,
+                        "status": code,
+                        "error": "",
+                        "attempts": attempt,
+                        "url": target,
+                        "last_attempt_at": last_attempt_at,
+                    }
+                last_error = f"HTTP {code}"
+        except urllib.error.HTTPError as exc:
+            last_status = int(exc.code)
+            last_error = f"HTTP {exc.code}"
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            last_status = 0
+            last_error = str(exc)
+
+        if attempt <= len(retry_delays):
+            delay = float(retry_delays[attempt - 1])
+            if delay > 0:
+                sleeper(delay)
+
+    return {
+        "sent": False,
+        "status": last_status,
+        "error": last_error,
+        "attempts": max_attempts,
+        "url": target,
+        "last_attempt_at": last_attempt_at,
+    }
 
 
 def run_ingest(
@@ -321,6 +516,7 @@ def run_ingest(
         resolved_path = resolve_entry(path, media_root)
     except ScanError as exc:
         raise IntegrationError(str(exc), 400) from exc
+    resolved_was_dir = resolved_path.is_dir()
 
     group = resolve_group_for_path(resolved_path, media_root, group_id=group_id, target_dir=target_dir)
 
@@ -351,6 +547,7 @@ def run_ingest(
     def _notify(result_payload: dict[str, Any]) -> dict[str, Any]:
         if not clean_webhook:
             return result_payload
+        raw_targets = result_payload.get("targets")
         cb_res = webhook_sender(
             clean_webhook,
             {
@@ -364,10 +561,15 @@ def run_ingest(
                 "transfer_mode": effective_mode,
                 "counts": result_payload.get("counts"),
                 "scrape": result_payload.get("scrape"),
+                "targets": raw_targets if isinstance(raw_targets, list) else [],
                 "message": result_payload.get("message") or "",
             },
         )
         result_payload["webhook"] = cb_res
+        try:
+            update_integration_job(job_id, summary_patch={"webhook": cb_res})
+        except Exception:
+            pass
         return result_payload
 
     try:
@@ -403,12 +605,18 @@ def run_ingest(
         final_tmdb_id = int(meta["tmdb_id"]) if meta.get("tmdb_id") else resolved_tmdb
         final_bgm_id = int(meta["bangumi_id"]) if meta.get("bangumi_id") else resolved_bgm
         final_media_type = str(meta.get("media_type") or media_type or "tv")
-        work_title = str(meta.get("name") or meta.get("original_name") or "").strip()
+        work_title = (
+            str(meta.get("name") or meta.get("original_name") or "").strip()
+            or (f"Bangumi-{final_bgm_id}" if final_bgm_id else f"TMDB-{final_tmdb_id}")
+        )
+        if not str(meta.get("name") or "").strip():
+            meta = {**meta, "name": work_title}
 
         work_key = f"ext-{final_media_type}-{final_tmdb_id or final_bgm_id}"
         _bind_scan_to_metadata(scan, meta, work_key=work_key, forced_season=season)
         scan_id = str(put_scan(scan))
         saved_scan = scan
+        files_by_id = {str(r.get("id") or ""): r for r in saved_scan.get("files") or []}
 
         preview_data = build_preview(saved_scan, preset, settings)
         preview_summary = preview_data.get("summary") or {}
@@ -424,19 +632,29 @@ def run_ingest(
         }
 
         if dry_run:
-            summary_payload = {
-                "preview": preview_summary,
-                "targets": [
+            dry_targets: list[dict[str, Any]] = []
+            for row in preview_rows:
+                if row.get("action") != "rename":
+                    continue
+                src_row = files_by_id.get(str(row.get("file_id") or ""))
+                t_season, t_ep = _extract_target_season_episode(
+                    src_row, row.get("category"), final_media_type
+                )
+                dry_targets.append(
                     {
                         "original_path": row.get("original_path"),
                         "new_path": row.get("new_path"),
+                        "target_path": row.get("new_path"),
                         "category": row.get("category"),
                         "status": row.get("status"),
                         "messages": row.get("messages") or [],
+                        "season": t_season,
+                        "episode": t_ep,
                     }
-                    for row in preview_rows
-                    if row.get("action") == "rename"
-                ],
+                )
+            summary_payload = {
+                "preview": preview_summary,
+                "targets": dry_targets,
             }
             update_integration_job(
                 job_id,
@@ -451,6 +669,7 @@ def run_ingest(
             )
             return {
                 "job_id": job_id,
+                "external_ref": external_ref,
                 "status": "dry_run",
                 "dry_run": True,
                 "work": work_info,
@@ -459,7 +678,7 @@ def run_ingest(
                 "transfer_mode": effective_mode,
                 "scrape_enabled": effective_scrape,
                 "preview": preview_summary,
-                "targets": summary_payload["targets"],
+                "targets": dry_targets,
             }
 
         # 预览有严重冲突（如多文件映射到同一目标路径）时安全拦下，不盲目写盘
@@ -469,7 +688,7 @@ def run_ingest(
                 for r in preview_rows
                 if r.get("status") == "error"
             ]
-            summary_payload = {"preview": preview_summary, "errors": err_msgs[:20]}
+            summary_payload = {"preview": preview_summary, "errors": err_msgs[:20], "targets": []}
             update_integration_job(
                 job_id,
                 status="needs_attention",
@@ -484,6 +703,7 @@ def run_ingest(
             return _notify(
                 {
                     "job_id": job_id,
+                    "external_ref": external_ref,
                     "status": "needs_attention",
                     "work": work_info,
                     "scan_id": scan_id,
@@ -492,11 +712,13 @@ def run_ingest(
                     "message": "预览发现目标路径冲突，已拦截等待人工处理",
                     "preview": preview_summary,
                     "errors": err_msgs[:20],
+                    "targets": [],
                 }
             )
 
         plan = build_plan(preview_rows)
         if not plan:
+            noop_counts = {"done": 0, "skipped": len(preview_rows), "failed": 0, "conflict": 0}
             update_integration_job(
                 job_id,
                 status="done",
@@ -506,20 +728,23 @@ def run_ingest(
                 media_type=final_media_type,
                 scan_id=scan_id,
                 message="所有文件已在目标位置，无需整理",
-                summary={"counts": {"done": 0, "skipped": len(preview_rows), "failed": 0, "conflict": 0}},
+                summary={"counts": noop_counts, "targets": []},
             )
-            return {
-                "job_id": job_id,
-                "status": "done",
-                "work": work_info,
-                "scan_id": scan_id,
-                "operation_id": None,
-                "transfer_mode": effective_mode,
-                "message": "所有文件已在目标位置，无需整理",
-                "counts": {"done": 0, "skipped": len(preview_rows), "failed": 0, "conflict": 0},
-                "scrape": None,
-                "targets": [],
-            }
+            return _notify(
+                {
+                    "job_id": job_id,
+                    "external_ref": external_ref,
+                    "status": "done",
+                    "work": work_info,
+                    "scan_id": scan_id,
+                    "operation_id": None,
+                    "transfer_mode": effective_mode,
+                    "message": "所有文件已在目标位置，无需整理",
+                    "counts": noop_counts,
+                    "scrape": None,
+                    "targets": [],
+                }
+            )
 
         groups_snapshot = saved_scan.get("groups") or [group]
         operation_id, _ = create_operation(
@@ -546,7 +771,6 @@ def run_ingest(
         op_now = get_operation(operation_id) or {}
         targets_done: list[dict[str, Any]] = []
         done_videos_for_scrape: list[dict[str, Any]] = []
-        files_by_id = {str(r.get("id") or ""): r for r in saved_scan.get("files") or []}
 
         for item in op_now.get("items") or []:
             if item.get("status") != "planned":
@@ -566,6 +790,10 @@ def run_ingest(
                 final_target or str(item.get("target_path") or ""),
                 msg,
             )
+            row = files_by_id.get(str(item.get("file_id") or "")) or {}
+            target_season, target_episode = _extract_target_season_episode(
+                row, item.get("category"), final_media_type
+            )
             targets_done.append(
                 {
                     "original_path": item.get("original_path"),
@@ -573,16 +801,17 @@ def run_ingest(
                     "category": item.get("category"),
                     "status": st,
                     "message": msg,
+                    "season": target_season,
+                    "episode": target_episode,
                 }
             )
             if st == "done" and item.get("category") == "video":
-                row = files_by_id.get(str(item.get("file_id") or "")) or {}
                 fields = row.get("fields") or {}
                 done_videos_for_scrape.append(
                     {
                         "target_path": final_target,
-                        "season": fields.get("season"),
-                        "episode": fields.get("episode"),
+                        "season": target_season if target_season is not None else fields.get("season"),
+                        "episode": target_episode if target_episode is not None else fields.get("episode"),
                         "kind": row.get("kind") or "episode",
                         "ep_title": fields.get("ep_title") or "",
                     }
@@ -596,13 +825,20 @@ def run_ingest(
             pass
 
         keep_empty_dirs = bool(settings.get("execution.keep_empty_dirs", False))
-        if effective_mode != "hardlink" and not keep_empty_dirs:
+        if (
+            effective_mode != "hardlink"
+            and not keep_empty_dirs
+            and any(t["status"] == "done" for t in targets_done)
+        ):
             try:
-                cleanup_done_sources(
-                    [t for t in targets_done if t["status"] == "done"],
-                    group_map,
-                    media_root,
-                    low_io,
+                group_source_path = Path(str(group.get("source") or media_root))
+                _cleanup_moved_source_dirs(
+                    resolved_path,
+                    resolved_was_dir=resolved_was_dir,
+                    group_source=group_source_path,
+                    media_root=media_root,
+                    low_io=low_io,
+                    delay_ms=per_item_delay,
                 )
             except Exception:
                 pass
@@ -653,7 +889,7 @@ def run_ingest(
         job_summary = {
             "counts": counts,
             "scrape": scrape_summary,
-            "targets": targets_done[:50],
+            "targets": targets_done,
         }
         update_integration_job(
             job_id,
@@ -670,6 +906,7 @@ def run_ingest(
         return _notify(
             {
                 "job_id": job_id,
+                "external_ref": external_ref,
                 "status": op_status,
                 "work": work_info,
                 "scan_id": scan_id,
@@ -683,17 +920,21 @@ def run_ingest(
         )
     except IntegrationError as exc:
         if clean_webhook:
-            _notify({"status": "failed", "message": str(exc)})
+            _notify({"status": "failed", "targets": [], "message": str(exc)})
         raise
     except (ScanError, MetadataError) as exc:
-        update_integration_job(job_id, status="failed", message=str(exc))
+        update_integration_job(
+            job_id, status="failed", message=str(exc), summary_patch={"targets": []}
+        )
         if clean_webhook:
-            _notify({"status": "failed", "message": str(exc)})
+            _notify({"status": "failed", "targets": [], "message": str(exc)})
         raise IntegrationError(str(exc), 400) from exc
     except Exception as exc:
-        update_integration_job(job_id, status="failed", message=f"执行异常：{exc}")
+        update_integration_job(
+            job_id, status="failed", message=f"执行异常：{exc}", summary_patch={"targets": []}
+        )
         if clean_webhook:
-            _notify({"status": "failed", "message": f"执行异常：{exc}"})
+            _notify({"status": "failed", "targets": [], "message": f"执行异常：{exc}"})
         raise IntegrationError(f"联动入库失败：{exc}", 500) from exc
 
 
@@ -771,6 +1012,7 @@ def submit_ingest_async(**kwargs: Any) -> dict[str, Any]:
     thread.start()
     return {
         "job_id": job_id,
+        "external_ref": str(kwargs.get("external_ref") or ""),
         "status": "queued",
         "async_mode": True,
         "transfer_mode": effective_mode,

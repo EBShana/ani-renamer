@@ -14,6 +14,9 @@ def _row_to_job(row) -> dict[str, Any]:
         summary = json.loads(row["summary"] or "{}")
     except json.JSONDecodeError:
         summary = {}
+    summary_dict = summary if isinstance(summary, dict) else {}
+    targets = summary_dict.get("targets")
+    webhook = summary_dict.get("webhook")
     return {
         "id": row["id"],
         "external_ref": row["external_ref"] or "",
@@ -31,7 +34,9 @@ def _row_to_job(row) -> dict[str, Any]:
         "scan_id": row["scan_id"] or "",
         "operation_id": row["operation_id"] or "",
         "message": row["message"] or "",
-        "summary": summary if isinstance(summary, dict) else {},
+        "targets": targets if isinstance(targets, list) else [],
+        "webhook": webhook if isinstance(webhook, dict) else None,
+        "summary": summary_dict,
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
     }
@@ -95,8 +100,10 @@ def update_integration_job(
     media_type: str | None = None,
     scan_id: str | None = None,
     operation_id: str | None = None,
+    external_ref: str | None = None,
     message: str | None = None,
     summary: dict[str, Any] | None = None,
+    summary_patch: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     fields: list[str] = ["updated_at = ?"]
     params: list[Any] = [_now()]
@@ -121,14 +128,35 @@ def update_integration_job(
     if operation_id is not None:
         fields.append("operation_id = ?")
         params.append(str(operation_id))
+    if external_ref is not None:
+        fields.append("external_ref = ?")
+        params.append(str(external_ref))
     if message is not None:
         fields.append("message = ?")
         params.append(str(message))
-    if summary is not None:
-        fields.append("summary = ?")
-        params.append(json.dumps(summary, ensure_ascii=False))
-    params.append(job_id)
     with _connect() as conn:
+        if summary is not None:
+            merged_summary = dict(summary)
+            if summary_patch:
+                merged_summary.update(summary_patch)
+            fields.append("summary = ?")
+            params.append(json.dumps(merged_summary, ensure_ascii=False))
+        elif summary_patch is not None:
+            existing_row = conn.execute(
+                "SELECT summary FROM integration_jobs WHERE id = ?", (job_id,)
+            ).fetchone()
+            if existing_row is None:
+                return None
+            try:
+                current_summary = json.loads(existing_row["summary"] or "{}")
+            except json.JSONDecodeError:
+                current_summary = {}
+            if not isinstance(current_summary, dict):
+                current_summary = {}
+            current_summary.update(summary_patch)
+            fields.append("summary = ?")
+            params.append(json.dumps(current_summary, ensure_ascii=False))
+        params.append(job_id)
         conn.execute(f"UPDATE integration_jobs SET {', '.join(fields)} WHERE id = ?", params)
         row = conn.execute("SELECT * FROM integration_jobs WHERE id = ?", (job_id,)).fetchone()
     return _row_to_job(row) if row is not None else None

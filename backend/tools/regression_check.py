@@ -5075,6 +5075,497 @@ def main() -> int:
             scraper_mod.fetch_merged_metadata = orig_fetch_merged
             scraper_mod.download_binary = orig_dl
 
+        # 18.10 外部联动 4 项增强（Ani-Radar + 115 云盘 move 场景）：
+        # (1) Webhook & jobs/{id} 统一返回完整 targets（含 season/episode，不截断）；
+        # (2) SQLite 持久化 external_ref / targets / webhook 状态 + Webhook 失败重试 (2s/5s/15s)；
+        # (3) move 模式安全清理 path 下空子目录（不删非空、不碰外部兄弟目录、权限报错不中断）+ 刮削写盘并发上限与间隔；
+        # (4) 纯 bangumi_id 反查 TMDB 未命中或异常时自动降级纯 Bangumi 完成重命名与入库刮削。
+        import io  # noqa: E402
+        import threading  # noqa: E402
+        import time as _time  # noqa: E402
+        import urllib.error  # noqa: E402
+        import urllib.request  # noqa: E402
+        import app.core.integration as integ_mod  # noqa: E402
+        from app.api.routes_integration import job_detail as route_job_detail  # noqa: E402
+        from app.core.integration import (  # noqa: E402
+            deliver_webhook,
+            run_ingest as ext_run_ingest,
+            submit_ingest_async as ext_submit_async,
+        )
+        from app.core.metadata import MetadataError  # noqa: E402
+
+        radar_dl = media / "radar_115_dl"
+        radar_lib = media / "radar_115_lib"
+        radar_dl.mkdir(parents=True, exist_ok=True)
+        radar_lib.mkdir(parents=True, exist_ok=True)
+        radar_group = create_group({"name": "AniRadar115", "source": str(radar_dl), "target": str(radar_lib)})
+
+        # (1) 异步联动 + Webhook + jobs/{id} 完整 targets（含 season/episode 与非视频 null）+ external_ref
+        task_tv = radar_dl / "ani-radar" / "task-frieren"
+        task_tv.mkdir(parents=True, exist_ok=True)
+        (task_tv / "01.mkv").write_bytes(b"v1")
+        (task_tv / "01.sc.ass").write_bytes(b"s1")
+        (task_tv / "02.mkv").write_bytes(b"v2")
+
+        fake_radar_meta = {
+            "source": "tmdb",
+            "tmdb_id": 209867,
+            "bangumi_id": 400602,
+            "media_type": "tv",
+            "name": "葬送的芙莉莲",
+            "original_name": "葬送のフリーレン",
+            "year": 2023,
+            "premiered": "2023-09-29",
+            "overview": "勇者一行之后的故事",
+            "rating": 9.1,
+            "votes": 5000,
+            "genres": ["动画"],
+            "tags": ["奇幻"],
+            "studios": ["MADHOUSE"],
+            "actors": [],
+            "directors": [],
+            "writers": [],
+            "poster_url": "https://img.example/p.jpg",
+            "fanart_url": "",
+            "seasons": [{"season_number": 1, "poster_url": "https://img.example/s1.jpg"}],
+            "episodes": {
+                "1:1": {"season": 1, "episode": 1, "name": "冒险的终点", "overview": "", "air_date": "2023-09-29", "still_url": ""},
+                "1:2": {"season": 1, "episode": 2, "name": "没必要是魔法", "overview": "", "air_date": "2023-09-29", "still_url": ""},
+            },
+        }
+        hook_received: list[dict] = []
+
+        def _capture_hook(url: str, payload: dict) -> dict:
+            hook_received.append({"url": url, "payload": payload})
+            return {
+                "sent": True,
+                "status": 200,
+                "error": "",
+                "attempts": 1,
+                "url": url,
+                "last_attempt_at": "2026-12-08T00:00:00+00:00",
+            }
+
+        async_res = ext_submit_async(
+            path=str(task_tv),
+            tmdb_id=209867,
+            bangumi_id=400602,
+            media_type="tv",
+            season=1,
+            group_id=radar_group["id"],
+            transfer_mode="hardlink",
+            scrape=False,
+            external_ref="ani-radar-ref-001",
+            webhook_url="http://ani-radar.local/webhook",
+            meta_fetcher=lambda **_kw: dict(fake_radar_meta),
+            webhook_sender=_capture_hook,
+        )
+        for _ in range(100):
+            job_state = route_job_detail(async_res["job_id"])
+            if job_state["status"] not in ("queued", "running") and job_state.get("webhook"):
+                break
+            _time.sleep(0.02)
+        job_state = route_job_detail(async_res["job_id"])
+        hook_payload = hook_received[0]["payload"] if hook_received else {}
+        hook_targets = hook_payload.get("targets") or []
+        job_targets = job_state.get("targets") or []
+        video_targets = [t for t in job_targets if t.get("category") == "video"]
+        sub_targets = [t for t in job_targets if t.get("category") == "subtitle"]
+        check(
+            "外部联动增强：Webhook 与 jobs/{id} 统一返回 targets（含 season/episode）及持久化 external_ref/webhook",
+            async_res.get("external_ref") == "ani-radar-ref-001"
+            and len(hook_received) == 1
+            and hook_payload.get("external_ref") == "ani-radar-ref-001"
+            and len(hook_targets) == 3
+            and hook_targets == job_targets
+            and job_state.get("external_ref") == "ani-radar-ref-001"
+            and (job_state.get("webhook") or {}).get("sent") is True
+            and sorted((t["season"], t["episode"]) for t in video_targets) == [(1, 1), (1, 2)]
+            and len(sub_targets) == 1
+            and sub_targets[0]["season"] is None
+            and sub_targets[0]["episode"] is None,
+            f"job={job_state.get('status')} ext={job_state.get('external_ref')} vt={video_targets} st={sub_targets} wh={job_state.get('webhook')}",
+        )
+
+        # (1b) 剧场版 targets 的 season/episode 为 null，且 >50 条目标不被截断
+        task_movie = radar_dl / "ani-radar" / "task-movie"
+        task_movie.mkdir(parents=True, exist_ok=True)
+        (task_movie / "Suzume.2022.1080p.mkv").write_bytes(b"mv")
+        movie_res = ext_run_ingest(
+            path=str(task_movie),
+            tmdb_id=916224,
+            media_type="movie",
+            group_id=radar_group["id"],
+            transfer_mode="hardlink",
+            scrape=False,
+            external_ref="ani-radar-movie-01",
+            meta_fetcher=lambda **_kw: {
+                "source": "tmdb",
+                "tmdb_id": 916224,
+                "media_type": "movie",
+                "name": "铃芽之旅",
+                "original_name": "すずめの戸締まり",
+                "year": 2022,
+                "premiered": "2022-11-11",
+                "episodes": {},
+                "seasons": [],
+            },
+        )
+        movie_job = route_job_detail(movie_res["job_id"])
+        check(
+            "外部联动增强：剧场版 targets 的 season 与 episode 均为 null",
+            movie_res["status"] == "done"
+            and len(movie_job["targets"]) == 1
+            and movie_job["targets"][0]["season"] is None
+            and movie_job["targets"][0]["episode"] is None,
+            str(movie_job.get("targets")),
+        )
+
+        task_long = radar_dl / "ani-radar" / "task-long55"
+        task_long.mkdir(parents=True, exist_ok=True)
+        for ep_i in range(1, 56):
+            (task_long / f"LongShow - {ep_i:02d}.mkv").write_bytes(b"v")
+        long_res = ext_run_ingest(
+            path=str(task_long),
+            tmdb_id=777001,
+            media_type="tv",
+            season=1,
+            group_id=radar_group["id"],
+            transfer_mode="hardlink",
+            scrape=False,
+            external_ref="ani-radar-long55",
+            meta_fetcher=lambda **_kw: {
+                "source": "tmdb",
+                "tmdb_id": 777001,
+                "media_type": "tv",
+                "name": "长篇测试番",
+                "original_name": "LongShow",
+                "year": 2020,
+                "episodes": {},
+                "seasons": [],
+            },
+        )
+        long_job = route_job_detail(long_res["job_id"])
+        check(
+            "外部联动增强：长篇 55 集 targets 在 SQLite 持久化中完整保留不截断",
+            len(long_res["targets"]) == 55 and len(long_job["targets"]) == 55,
+            f"sync={len(long_res['targets'])} job={len(long_job['targets'])}",
+        )
+
+        # (2) Webhook 失败重试（2s / 5s / 15s，最多重试 3 次，共 4 次尝试）
+        orig_urlopen = urllib.request.urlopen
+        try:
+            retry_sleeps: list[float] = []
+            call_count = {"n": 0}
+
+            class _FakeResp:
+                def __init__(self, status: int) -> None:
+                    self.status = status
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_a):
+                    return False
+
+            def _flaky_urlopen(_req, timeout=15):
+                call_count["n"] += 1
+                if call_count["n"] == 1:
+                    raise urllib.error.HTTPError("http://h", 502, "Bad Gateway", {}, io.BytesIO(b""))
+                if call_count["n"] == 2:
+                    raise TimeoutError("timed out")
+                return _FakeResp(204)
+
+            urllib.request.urlopen = _flaky_urlopen
+            wh_ok = deliver_webhook(
+                "http://ani-radar.local/hook",
+                {"event": "integration.ingest.completed"},
+                sleeper=retry_sleeps.append,
+            )
+            check(
+                "Webhook 重试：前两次失败（502 / 超时）按 2s/5s 退避并在第 3 次 204 成功",
+                wh_ok["sent"] is True
+                and wh_ok["status"] == 204
+                and wh_ok["attempts"] == 3
+                and retry_sleeps == [2.0, 5.0],
+                f"res={wh_ok} sleeps={retry_sleeps}",
+            )
+
+            fail_sleeps: list[float] = []
+
+            def _always_503(_req, timeout=15):
+                raise urllib.error.HTTPError("http://h", 503, "Unavailable", {}, io.BytesIO(b""))
+
+            urllib.request.urlopen = _always_503
+            wh_fail = deliver_webhook(
+                "http://ani-radar.local/hook",
+                {"event": "integration.ingest.completed"},
+                sleeper=fail_sleeps.append,
+            )
+            check(
+                "Webhook 重试：连续失败最多重试 3 次（2s/5s/15s）并记录最终失败状态",
+                wh_fail["sent"] is False
+                and wh_fail["status"] == 503
+                and wh_fail["attempts"] == 4
+                and wh_fail["error"] == "HTTP 503"
+                and fail_sleeps == [2.0, 5.0, 15.0],
+                f"res={wh_fail} sleeps={fail_sleeps}",
+            )
+        finally:
+            urllib.request.urlopen = orig_urlopen
+
+        # (3a) move 模式清理 path 下空子目录（保留非空目录、不碰外部兄弟空目录、rmdir 报错不中断）
+        sibling_empty = radar_dl / "ani-radar" / "task-sibling-empty"
+        sibling_empty.mkdir(parents=True, exist_ok=True)
+        task_move_partial = radar_dl / "ani-radar" / "task-move-partial"
+        (task_move_partial / "Season 01").mkdir(parents=True, exist_ok=True)
+        (task_move_partial / "empty-sub").mkdir(parents=True, exist_ok=True)
+        (task_move_partial / "keep-nonempty").mkdir(parents=True, exist_ok=True)
+        (task_move_partial / "Season 01" / "MoveShow - 01.mkv").write_bytes(b"mv1")
+        # 隐藏文件（如 .aria2 / .downloading）不会被搬走，目录保持非空，清理时绝不能删
+        (task_move_partial / "keep-nonempty" / ".downloading").write_text("keep", encoding="utf-8")
+
+        move_res = ext_run_ingest(
+            path=str(task_move_partial),
+            tmdb_id=777002,
+            media_type="tv",
+            season=1,
+            group_id=radar_group["id"],
+            transfer_mode="move",
+            scrape=False,
+            meta_fetcher=lambda **_kw: {
+                "source": "tmdb",
+                "tmdb_id": 777002,
+                "media_type": "tv",
+                "name": "云盘移动清理番",
+                "original_name": "MoveShow",
+                "year": 2024,
+                "episodes": {},
+                "seasons": [],
+            },
+        )
+        check(
+            "move 模式空目录清理：删掉已空的 Season 01 与 empty-sub，保留非空 keep-nonempty 且不碰外部兄弟空目录",
+            move_res["status"] == "done"
+            and not (task_move_partial / "Season 01").exists()
+            and not (task_move_partial / "empty-sub").exists()
+            and (task_move_partial / "keep-nonempty" / ".downloading").is_file()
+            and sibling_empty.is_dir(),
+            f"res={move_res['status']} partial_exists={list(task_move_partial.rglob('*'))} sib={sibling_empty.exists()}",
+        )
+
+        # (3b) move 模式 rmdir 报权限异常时绝不中断主流程
+        task_move_perm = radar_dl / "ani-radar" / "task-move-perm"
+        (task_move_perm / "sub").mkdir(parents=True, exist_ok=True)
+        (task_move_perm / "sub" / "PermShow - 01.mkv").write_bytes(b"pm1")
+        orig_rmdir = os.rmdir
+        try:
+            def _deny_rmdir(_p):
+                raise PermissionError("cloud mount permission denied")
+
+            os.rmdir = _deny_rmdir
+            perm_res = ext_run_ingest(
+                path=str(task_move_perm),
+                tmdb_id=777003,
+                media_type="tv",
+                season=1,
+                group_id=radar_group["id"],
+                transfer_mode="move",
+                scrape=False,
+                meta_fetcher=lambda **_kw: {
+                    "source": "tmdb",
+                    "tmdb_id": 777003,
+                    "media_type": "tv",
+                    "name": "云盘权限容错番",
+                    "original_name": "PermShow",
+                    "year": 2024,
+                    "episodes": {},
+                    "seasons": [],
+                },
+            )
+            check(
+                "move 模式云盘容错：空目录删除报 PermissionError 不中断主入库流程",
+                perm_res["status"] == "done" and perm_res["counts"]["done"] == 1,
+                str(perm_res),
+            )
+        finally:
+            os.rmdir = orig_rmdir
+
+        # (3c) 刮削写盘并发上限（write_concurrency=1）与独立写盘间隔（write_delay_ms）
+        gate_state = {"cur": 0, "max_seen": 0, "delays": []}
+        gate_lock = threading.Lock()
+        orig_sleep_jitter = scraper_mod.sleep_jitter_ms
+        try:
+            def _spy_sleep(delay_ms: int, jitter_ratio: float = 0.2) -> float:
+                with gate_lock:
+                    gate_state["cur"] += 1
+                    gate_state["max_seen"] = max(gate_state["max_seen"], gate_state["cur"])
+                    gate_state["delays"].append(delay_ms)
+                _time.sleep(0.03)
+                with gate_lock:
+                    gate_state["cur"] -= 1
+                return 0.03
+
+            scraper_mod.sleep_jitter_ms = _spy_sleep
+            conc_settings = {
+                **load_settings(),
+                "scraper.write_nfo": True,
+                "scraper.download_poster": False,
+                "scraper.download_fanart": False,
+                "scraper.download_season_poster": False,
+                "scraper.download_episode_thumb": False,
+                "scraper.write_delay_ms": 180,
+                "scraper.write_concurrency": 1,
+                "execution.item_delay_ms": 0,
+            }
+            conc_roots = [radar_lib / f"ConcShow{i}" for i in (1, 2)]
+            for r in conc_roots:
+                (r / "Season 01").mkdir(parents=True, exist_ok=True)
+                (r / "Season 01" / "Show - S01E01.mkv").write_bytes(b"v")
+            threads = [
+                threading.Thread(
+                    target=scraper_mod.scrape_work,
+                    kwargs=dict(
+                        show_root=r,
+                        meta={
+                            "media_type": "tv",
+                            "tmdb_id": 8800 + i,
+                            "name": f"并发测试{i}",
+                            "episodes": {},
+                            "seasons": [],
+                        },
+                        video_entries=[
+                            {
+                                "target_path": str(r / "Season 01" / "Show - S01E01.mkv"),
+                                "season": 1,
+                                "episode": 1,
+                                "kind": "episode",
+                            }
+                        ],
+                        settings=conc_settings,
+                        boundary=radar_lib,
+                    ),
+                )
+                for i, r in enumerate(conc_roots)
+            ]
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join(timeout=5)
+            check(
+                "刮削防风控：write_concurrency=1 保证并发任务全局串行写盘，且生效独立 write_delay_ms",
+                gate_state["max_seen"] == 1
+                and len(gate_state["delays"]) == 4
+                and all(d == 180 for d in gate_state["delays"]),
+                str(gate_state),
+            )
+        finally:
+            scraper_mod.sleep_jitter_ms = orig_sleep_jitter
+
+        # (4) 纯 bangumi_id 兜底兼容：反查 TMDB 未命中或 TMDB 报错时降级纯 Bangumi 完成重命名、入库与刮削
+        orig_fetch_bgm = scraper_mod.fetch_bangumi_subject
+        orig_res_tmdb = scraper_mod.resolve_tmdb_from_bangumi
+        orig_fetch_tv_full = scraper_mod.fetch_tv_full
+        try:
+            fake_bgm_only = {
+                "source": "bangumi",
+                "bangumi_id": 999888,
+                "media_type": "tv",
+                "name": "冷门联动OVA",
+                "original_name": "Rare OVA",
+                "year": 2024,
+                "premiered": "2024-06-01",
+                "overview": "仅存在于 Bangumi 的冷门 OVA 简介",
+                "rating": 8.4,
+                "votes": 320,
+                "genres": ["动画"],
+                "tags": ["OVA"],
+                "studios": ["Shaft"],
+                "actors": [],
+                "directors": [],
+                "writers": [],
+                "poster_url": "https://bgm.example/cover.jpg",
+                "fanart_url": "",
+                "seasons": [{"season_number": 1, "name": "冷门联动OVA", "episode_count": 2}],
+                "episodes": {
+                    "1:1": {"season": 1, "episode": 1, "name": "第一话 序章", "overview": "OVA1", "air_date": "2024-06-01", "still_url": ""},
+                },
+            }
+            scraper_mod.fetch_bangumi_subject = lambda sid, token="": dict(fake_bgm_only)
+            # 先测反查 TMDB 返回 None
+            scraper_mod.resolve_tmdb_from_bangumi = lambda *_a, **_kw: None
+            bgm_settings = {
+                **load_settings(),
+                "providers.tmdb_api_key": "fake-tmdb-key",
+                "scraper.source_title": "tmdb_first",
+                "scraper.download_poster": True,
+                "scraper.download_season_poster": True,
+            }
+            merged_bgm_miss = scraper_mod.fetch_merged_metadata(
+                tmdb_id=None,
+                bangumi_id=999888,
+                media_type="",
+                seasons=[2],
+                settings=bgm_settings,
+                season_for_bgm=2,
+            )
+            # 再测反查命中但拉 TMDB 详情报 MetadataError 时依然自动降级纯 Bangumi
+            scraper_mod.resolve_tmdb_from_bangumi = lambda *_a, **_kw: {"id": 55555, "media_type": "tv"}
+
+            def _boom_tmdb(*_a, **_kw):
+                raise MetadataError("TMDB 503")
+
+            scraper_mod.fetch_tv_full = _boom_tmdb
+            merged_bgm_err = scraper_mod.fetch_merged_metadata(
+                tmdb_id=None,
+                bangumi_id=999888,
+                media_type="",
+                seasons=[2],
+                settings=bgm_settings,
+                season_for_bgm=2,
+            )
+
+            task_bgm = radar_dl / "ani-radar" / "task-bgm-only"
+            task_bgm.mkdir(parents=True, exist_ok=True)
+            (task_bgm / "RareShow - 01 [1080p].mkv").write_bytes(b"bgm-v1")
+            bgm_ingest = ext_run_ingest(
+                path=str(task_bgm),
+                bangumi_id=999888,
+                season=2,
+                group_id=radar_group["id"],
+                transfer_mode="move",
+                scrape=True,
+                external_ref="ani-radar-bgm-only",
+                image_downloader=lambda _url: b"\xff\xd8\xff\xe0BGM",
+            )
+            bgm_show_root = radar_lib / "冷门联动OVA (2024)"
+            bgm_ep_nfo = next((bgm_show_root / "Season 02").glob("*.nfo"), None)
+            bgm_ep_xml = bgm_ep_nfo.read_text(encoding="utf-8") if bgm_ep_nfo else ""
+            bgm_tv_xml = (bgm_show_root / "tvshow.nfo").read_text(encoding="utf-8") if (bgm_show_root / "tvshow.nfo").is_file() else ""
+            check(
+                "纯 bangumi_id 兜底：TMDB 反查未命中/异常时自动降级纯 Bangumi 完成重命名、入库与 NFO/海报刮削",
+                merged_bgm_miss.get("tmdb_id") is None
+                and "2:1" in (merged_bgm_miss.get("episodes") or {})
+                and merged_bgm_err.get("tmdb_id") is None
+                and merged_bgm_err.get("bangumi_id") == 999888
+                and bgm_ingest["status"] == "done"
+                and bgm_ingest["work"]["tmdb_id"] is None
+                and bgm_ingest["work"]["bangumi_id"] == 999888
+                and bgm_ingest["targets"][0]["season"] == 2
+                and bgm_ingest["targets"][0]["episode"] == 1
+                and "<bangumiid>999888</bangumiid>" in bgm_tv_xml
+                and 'type="bangumi"' in bgm_ep_xml
+                and "第一话 序章" in bgm_ep_xml
+                and (bgm_show_root / "poster.jpg").is_file()
+                and (bgm_show_root / "season02-poster.jpg").is_file()
+                and not task_bgm.exists(),
+                f"ingest={bgm_ingest.get('status')} targets={bgm_ingest.get('targets')} tv={bool(bgm_tv_xml)} ep={bool(bgm_ep_xml)}",
+            )
+        finally:
+            scraper_mod.fetch_bangumi_subject = orig_fetch_bgm
+            scraper_mod.resolve_tmdb_from_bangumi = orig_res_tmdb
+            scraper_mod.fetch_tv_full = orig_fetch_tv_full
+
         passed = sum(1 for _, ok, _ in CHECKS if ok)
         total = len(CHECKS)
         print(f"\n结果：{passed}/{total} 通过")

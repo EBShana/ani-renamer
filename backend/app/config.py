@@ -680,6 +680,28 @@ SETTING_SPECS: list[SettingSpec] = [
         "scraper",
         "默认关闭：目标目录里已存在的 NFO 或图片会直接跳过，避免覆盖手工修改。",
     ),
+    SettingSpec(
+        "scraper.write_delay_ms",
+        "刮削写盘间隔（毫秒）",
+        "int",
+        0,
+        "scraper",
+        "刮削每写入一个 NFO 或单集剧照/海报后的等待毫秒数（带 ±20% 抖动）；设为 0 时沿用「单文件操作间隔」。"
+        "115 / CloudDrive2 / OpenList 等云盘挂载场景建议设为 150~500ms，避免长篇番剧瞬间高频写盘触发风控。范围 0~10000。",
+        min_value=0,
+        max_value=10000,
+    ),
+    SettingSpec(
+        "scraper.write_concurrency",
+        "刮削写盘并发上限",
+        "int",
+        1,
+        "scraper",
+        "全局同时向磁盘写入 NFO 与图片的最大并发数（默认 1，严格串行写入）。"
+        "多部番剧并发联动入库时可有效避免云盘挂载同时写入过多小文件触发风控。范围 1~8。",
+        min_value=1,
+        max_value=8,
+    ),
 ]
 
 
@@ -695,6 +717,8 @@ NETWORK_DRIVE_DEFAULTS: dict[str, Any] = {
     "execution.scan_dir_delay_ms": 120,
     "execution.retry_times": 2,
     "execution.retry_backoff_seconds": 10,
+    "scraper.write_delay_ms": 200,
+    "scraper.write_concurrency": 1,
 }
 
 
@@ -847,6 +871,8 @@ WORKFLOW_PRESET_OPTION_KEYS: dict[str, str] = {
     "scraper_download_fanart": "scraper.download_fanart",
     "scraper_download_episode_thumb": "scraper.download_episode_thumb",
     "scraper_overwrite_existing": "scraper.overwrite_existing",
+    "scraper_write_delay_ms": "scraper.write_delay_ms",
+    "scraper_write_concurrency": "scraper.write_concurrency",
 }
 
 # 旧版单层预设的完整键表：只用于读取 v6 及更早的快照和导入旧文件，

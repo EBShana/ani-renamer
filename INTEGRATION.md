@@ -64,7 +64,7 @@ Authorization: Bearer <你的API_KEY>
 | `id_type` | string | 否 | `"tmdb"` | 作品 ID 类型：`tmdb` 或 `bangumi`（兼容 `bgm`） |
 | `work_id` | string \| int | 否* | - | 作品 ID（配合 `id_type` 使用）；也可直接传下面两个明确字段 |
 | `tmdb_id` | int | 否* | - | TMDB 作品编号（TV 或 Movie） |
-| `bangumi_id` | int | 否* | - | Bangumi 条目编号；若只传它且需要 TMDB 图/字段，会自动反查 TMDB 补齐 |
+| `bangumi_id` | int | 否* | - | Bangumi 条目编号；若只传它且需要 TMDB 图/字段，会自动反查 TMDB 补齐；**反查未命中或 TMDB 异常时自动降级为纯 Bangumi 元数据完成重命名与入库** |
 | `media_type` | string | 否 | `""` | `"tv"` 或 `"movie"`；留空时按文件特征或元数据自动推断 |
 | `season` | int | 否 | `null` | 显式指定季号（如 `1`、`2`、`3`），特别适合只下了一季或 Bangumi 按季分条目的番剧 |
 | `group_id` | string | 否 | `""` | 指定使用哪个已配置目录组的目标目录（优先于自动匹配） |
@@ -104,6 +104,7 @@ Authorization: Bearer <你的API_KEY>
 ```json
 {
   "job_id": "job-43c37d66bd",
+  "external_ref": "req-20261208-001",
   "status": "queued",
   "async_mode": true,
   "transfer_mode": "hardlink",
@@ -117,6 +118,7 @@ Authorization: Bearer <你的API_KEY>
 ```json
 {
   "job_id": "job-43c37d66bd",
+  "external_ref": "req-20261208-001",
   "status": "done",
   "work": {
     "title": "葬送的芙莉莲",
@@ -153,18 +155,24 @@ Authorization: Bearer <你的API_KEY>
       "target_path": "/media/library/anime/葬送的芙莉莲 (2023)/Season 01/葬送的芙莉莲 - S01E01 [1080p].mkv",
       "category": "video",
       "status": "done",
-      "message": ""
+      "message": "",
+      "season": 1,
+      "episode": 1
     }
   ],
   "message": "入库完成（成功 28）"
 }
 ```
 
+> `targets` 中每个条目都带有解析出的数字 `season` 和 `episode`（剧场版或非视频文件如字幕/附件为 `null`）。外部软件可直接以 `targets` 作为入库后的唯一事实来源更新剧集状态，无需自行猜测原始下载文件名。
+
 ---
 
-### 3.2 Webhook 回调格式
+### 3.2 Webhook 回调格式与失败重试
 
-任务结束（成功、部分失败、冲突或失败）时，Anime Renamer 会向 `webhook_url` 发送一个 `POST` JSON 请求（`Content-Type: application/json`，超时 15 秒）：
+任务结束（成功、部分失败、冲突或失败）时，Anime Renamer 会向 `webhook_url` 发送 `POST` JSON 请求（`Content-Type: application/json`，单次超时 15 秒）：
+- **自动轻量重试**：目标返回非 2xx 或连接超时时，最多自动重试 **3 次**（间隔 **2s / 5s / 15s**），并将最后一次回调结果（`sent` / `status` / `attempts` / `error` / `last_attempt_at`）持久化记录到任务详情中。
+- **完整返回 `targets`**：Webhook 回调体与同步模式、`GET /api/integration/jobs/{job_id}` 保持一致，完整携带 `targets` 数组（含 `season` / `episode`）。
 
 ```json
 {
@@ -199,6 +207,17 @@ Authorization: Bearer <你的API_KEY>
     "failed": 0,
     "errors": []
   },
+  "targets": [
+    {
+      "original_path": "/media/downloads/[VCB-Studio] Sousou no Frieren/01.mkv",
+      "target_path": "/media/library/anime/葬送的芙莉莲 (2023)/Season 01/葬送的芙莉莲 - S01E01 [1080p].mkv",
+      "category": "video",
+      "status": "done",
+      "message": "",
+      "season": 1,
+      "episode": 1
+    }
+  ],
   "message": "入库完成（成功 28）"
 }
 ```
@@ -211,11 +230,11 @@ Authorization: Bearer <你的API_KEY>
 
 ---
 
-### 3.3 轮询查询任务状态
+### 3.3 轮询查询与漏回调对账
 
-如果不想搭 Webhook 接收端，也可以直接定时轮询：
+如果不想搭 Webhook 接收端，或者外部软件漏收了回调，可随时通过任务查询接口完整对账：
 
-- **查单条任务**：`GET /api/integration/jobs/{job_id}`
+- **查单条任务**：`GET /api/integration/jobs/{job_id}`（持久化返回 `external_ref`、完整的 `targets` 数组以及 `webhook` 最近一次回调状态）
 - **查最近列表**：`GET /api/integration/jobs?limit=30`
 
 任务记录持久化在 SQLite 中，重启容器后仍可查到；网页端「设置 → 外部联动 API」也会展示最近调用记录。
@@ -358,7 +377,11 @@ def ingest_downloaded_anime(
 1. **优先用 `async_mode: true` + `webhook_url`**：长篇番剧（如 100+ 集）下载单集剧照和生成 NFO 可能需要数十秒到数分钟，走异步不会卡死你的内容管理软件请求线程。
 2. **先用 `dry_run: true` 验证路径映射**：首次联调时开 `dry_run: true`，确认返回里的 `targets` 目标路径完全符合 Jellyfin / Emby 结构后再正式入库。
 3. **保存 `operation_id` 方便回滚**：建议在你的内容管理软件数据库里记下本软件返回的 `operation_id`，如果发现下载错资源，直接调 `POST /api/history/{operation_id}/undo` 就能干净撤销硬链接、NFO 与图片。
-4. **常见 HTTP 错误码**：
+4. **云端挂载盘（115 / CloudDrive2 / OpenList）使用 `transfer_mode: "move"` 建议**：
+   - `move` 模式移动完文件后，会自动清理传入 `path` 下已变空的子目录（绝不删除非空目录，也不扫描外部兄弟任务目录；遇到云盘挂载权限或延迟报错会安全跳过，不中断入库主流程）。
+   - 可在「设置 → 刮削」里配置 **「刮削写盘间隔（`scraper.write_delay_ms`）」**（如 `200`~`400`ms）和 **「刮削写盘并发上限（`scraper.write_concurrency`）」**（默认 `1`，全局串行写盘），避免长篇番剧或多任务并发刮削瞬间高频写盘触发 115 风控（开启「网盘模式」时也会自动填入推荐值）。
+5. **纯 `bangumi_id` 兜底入库**：对于只有 Bangumi 条目、在 TMDB 搜不到的冷门 OVA / SP，只需传入 `bangumi_id`（可配合 `season`），反查 TMDB 未命中或 TMDB 异常时会自动按 Bangumi 元数据完成重命名、入库和 NFO/海报刮削。
+6. **常见 HTTP 错误码**：
    - `401`：API Key 缺失或错误；
    - `400`：路径不在 `MEDIA_ROOT` 范围内、路径下无视频文件、未传有效作品 ID 或 `webhook_url` 协议非法；
    - `404`：指定的 `group_id` 或 `job_id` 不存在。

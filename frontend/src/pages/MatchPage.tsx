@@ -68,6 +68,8 @@ interface Props {
   reloadQueue: () => Promise<void>;
   onGoScan: () => void;
   onNext: () => void;
+  externalRefreshVersion?: number;
+  externalAutoResults?: Record<string, AutoMatchResult>;
 }
 
 export default function MatchPage({
@@ -77,6 +79,8 @@ export default function MatchPage({
   reloadQueue,
   onGoScan,
   onNext,
+  externalRefreshVersion = 0,
+  externalAutoResults,
 }: Props) {
   const [checkedWorks, setCheckedWorks] = useState<string[]>([]);
   const [carrying, setCarrying] = useState(false);
@@ -181,7 +185,13 @@ export default function MatchPage({
       setOverview(null);
       setSeasonPlans([]);
     }
-  }, [scan?.scan_id]);
+  }, [scan?.scan_id, externalRefreshVersion]);
+
+  useEffect(() => {
+    if (externalAutoResults && Object.keys(externalAutoResults).length > 0) {
+      setAutoResults((prev) => ({ ...prev, ...externalAutoResults }));
+    }
+  }, [externalAutoResults]);
 
   useEffect(() => {
     setCheckedWorks(scan?.selections?.match ?? []);

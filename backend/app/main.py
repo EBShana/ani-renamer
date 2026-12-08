@@ -20,6 +20,7 @@ from .api import (
     routes_integration,
     routes_match,
     routes_meta,
+    routes_pipeline,
     routes_presets,
     routes_queue,
     routes_runs,
@@ -92,6 +93,7 @@ app.include_router(routes_execute.router, prefix="/api", tags=["execute"])
 app.include_router(routes_runs.router, prefix="/api", tags=["runs"])
 app.include_router(routes_auto.router, prefix="/api", tags=["auto"])
 app.include_router(routes_integration.router, prefix="/api", tags=["integration"])
+app.include_router(routes_pipeline.router, prefix="/api", tags=["pipeline"])
 
 
 @app.exception_handler(Exception)

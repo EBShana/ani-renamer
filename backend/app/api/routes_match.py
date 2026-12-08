@@ -237,20 +237,10 @@ def _season_recommendation(official: list[dict], group: dict) -> int | None:
 def _decorate_groups(scan: dict, groups: list[dict]) -> list[dict]:
     """给作品组附上季号相关的展示字段，前端据此决定是否显示季号下拉。"""
     state = scan.get("season_state") if isinstance(scan.get("season_state"), dict) else {}
-    anchors = _anchor_index()
     for group in groups:
         match = group.get("match") or {}
         info = state.get(group["group_id"])
-        anchor = anchors.get(str(group.get("title") or "").strip().lower())
-        group["anchor"] = (
-            {
-                "tmdb_id": anchor.get("tmdb_id"),
-                "media_type": str(anchor.get("media_type") or "tv"),
-                "name": str(anchor.get("title") or ""),
-            }
-            if anchor
-            else None
-        )
+        group["anchor"] = None
         official = (
             [item for item in info.get("seasons") or [] if isinstance(item, dict)]
             if isinstance(info, dict)
@@ -501,8 +491,6 @@ def _apply_meta(
 
     updates, missing = build_updates(rows, meta, season_override=season_override)
     updated = apply_field_updates(scan["scan_id"], updates, persist=False)
-    # 作品锚点：把「名称写法 → TMDB 编号」记下来，下次扫描不必重新搜索
-    _remember_anchor(rows, group, meta)
     # 季号规则：单季自动定季，多季有线索自动定季、无线索等用户确认，换 TMDB 作品时作废旧选择
     _record_season_state(scan, group["group_id"], meta, inferred_season=inferred_season)
     if persist:
@@ -809,7 +797,7 @@ def match_season(payload: SeasonRequest) -> dict:
     }
 
 
-MAX_AUTO_GROUPS = 40
+MAX_AUTO_GROUPS = 200
 
 
 def _candidate_brief(scored: dict) -> dict:
@@ -903,7 +891,6 @@ def match_auto(payload: AutoRequest) -> dict:
             rows_by_work_id.setdefault(wid, []).append(file_row)
 
     results: list[dict] = []
-    anchors = _anchor_index()
     for group in targets:
         query = str(group.get("title") or "")
         entry: dict = {
@@ -925,28 +912,6 @@ def match_auto(payload: AutoRequest) -> dict:
         rows = rows_by_work_id.get(group["group_id"]) or find_group(
             scan.get("files", []), group["group_id"]
         )
-        anchor = _anchor_for_group(group, rows, anchors)
-        if anchor is not None:
-            try:
-                meta, updated, missing = _apply_meta_with_retry(
-                    scan,
-                    group,
-                    rows,
-                    int(anchor["tmdb_id"]),
-                    str(anchor.get("media_type") or "tv"),
-                    persist=False,
-                )
-            except MetadataError as exc:
-                entry["message"] = f"已记住的作品读取失败：{exc}，改为重新搜索"
-            else:
-                entry["status"] = "anchor"
-                entry["query"] = f"已记住的作品 #{anchor['tmdb_id']}"
-                entry["meta"] = _meta_brief(meta)
-                entry["updated"] = updated
-                entry["missing"] = missing
-                entry["message"] = "这是你之前确认过的作品，已直接用它的 TMDB 编号，没有重新搜索"
-                results.append(entry)
-                continue
 
         def apply_candidate(candidate: dict) -> bool:
             try:

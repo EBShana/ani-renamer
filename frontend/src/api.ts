@@ -727,4 +727,21 @@ export const api = {
 
   integrationJobs: (limit = 20) =>
     request<{ jobs: import("./types").IntegrationJob[] }>(`/integration/jobs?limit=${limit}`),
+
+  pipelineRun: (payload: import("./types").PipelineRunRequest) =>
+    request<import("./types").PipelineJob>("/pipeline/run", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  pipelineLatest: () =>
+    request<{ job: import("./types").PipelineJob | null }>("/pipeline/latest"),
+
+  pipelineStatus: (jobId: string) =>
+    request<import("./types").PipelineJob>(`/pipeline/${jobId}`),
+
+  pipelineCancel: (jobId: string) =>
+    request<import("./types").PipelineJob>(`/pipeline/${jobId}/cancel`, {
+      method: "POST",
+    }),
 };

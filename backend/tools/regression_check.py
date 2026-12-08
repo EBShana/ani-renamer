@@ -4816,6 +4816,265 @@ def main() -> int:
             f"pending={pending_merged} same_s2={same_s2_merged}",
         )
 
+        # 18.8 网页端匹配结构刮削验证：scan 行仅含 fields.tmdb_id（无 row.match）且含 season_state 覆盖时能正常刮削
+        from app.core.scraper import scrape_operation  # noqa: E402
+
+        web_scrape_dir = root / "web_scrape_out" / "春物 (2013)" / "Season 02"
+        web_scrape_dir.mkdir(parents=True, exist_ok=True)
+        web_ep_file = web_scrape_dir / "春物 - S02E01.mkv"
+        web_ep_file.write_bytes(b"fake-video")
+        web_op = {
+            "id": "op-web-scrape",
+            "scan_id": "scan-web-scrape",
+            "summary": {
+                "groups": [
+                    {"id": "g-ws", "source": str(root / "web_scrape_out"), "target": str(root / "web_scrape_out")}
+                ]
+            },
+            "items": [
+                {
+                    "file_id": "wf1",
+                    "group_id": "g-ws",
+                    "category": "video",
+                    "status": "done",
+                    "target_path": str(web_ep_file),
+                }
+            ],
+        }
+        web_scan = {
+            "scan_id": "scan-web-scrape",
+            "files": [
+                {
+                    "id": "wf1",
+                    "category": "video",
+                    "kind": "episode",
+                    "season": 1,
+                    "episode": 1,
+                    "identify": {"work_id": "w:g-ws:oregairuzoku|", "title": "春物"},
+                    "fields": {
+                        "tmdb_id": "65676",
+                        "media_type": "tv",
+                        "series": "春物",
+                        "season": 1,
+                        "episode": 1,
+                    },
+                }
+            ],
+            "season_state": {
+                "w:g-ws:oregairuzoku|": {
+                    "tmdb_id": "65676",
+                    "seasons": [
+                        {"season_number": 1, "name": "S1", "episode_count": 13},
+                        {"season_number": 2, "name": "续", "episode_count": 13},
+                    ],
+                    "choice": 2,
+                    "mode": "auto",
+                }
+            },
+        }
+        captured_seasons: list[list[int]] = []
+
+        def fake_web_fetcher(**kwargs):
+            captured_seasons.append(list(kwargs.get("seasons") or []))
+            return {
+                "tmdb_id": 65676,
+                "media_type": "tv",
+                "name": "春物",
+                "original_name": "やはり俺の青春ラブコメはまちがっている。",
+                "year": 2013,
+                "overview": "测试简介",
+                "poster_url": "https://img.example/poster.jpg",
+                "fanart_url": "https://img.example/fanart.jpg",
+                "seasons": [{"season_number": 2, "poster_url": "https://img.example/s02.jpg"}],
+                "episodes": {
+                    "2:1": {
+                        "season": 2,
+                        "episode": 1,
+                        "name": "谁都不知道他们为什么来到这里",
+                        "overview": "第二季第1集简介",
+                        "still_url": "https://img.example/s2e1.jpg",
+                    }
+                },
+            }
+
+        progress_snaps: list[dict] = []
+        web_scrape_res = scrape_operation(
+            web_op,
+            web_scan,
+            {**load_settings(), "scraper.overwrite_existing": True},
+            root,
+            downloader=lambda _u: b"\xff\xd8\xff\xe0FAKEJPEG",
+            meta_fetcher=fake_web_fetcher,
+            progress_callback=lambda snap: progress_snaps.append(dict(snap)),
+        )
+        check(
+            "网页端刮削修复：仅 fields.tmdb_id（无 row.match）也能触发刮削，且按 season_state 正确刮第 2 季",
+            web_scrape_res["works_scraped"] == 1
+            and web_scrape_res["nfo_written"] == 2
+            and web_scrape_res["images_downloaded"] == 4
+            and web_scrape_res["failed"] == 0
+            and captured_seasons == [[2]]
+            and (root / "web_scrape_out" / "春物 (2013)" / "tvshow.nfo").is_file()
+            and (root / "web_scrape_out" / "春物 (2013)" / "season02-poster.jpg").is_file()
+            and (web_scrape_dir / "春物 - S02E01.nfo").is_file()
+            and "谁都不知道他们为什么来到这里" in (web_scrape_dir / "春物 - S02E01.nfo").read_text(encoding="utf-8"),
+            f"res={web_scrape_res} seasons={captured_seasons}",
+        )
+        check(
+            "刮削实时进度回调：上报 running → done 且完成步数/作品数/NFO/图片统计齐全",
+            len(progress_snaps) >= 2
+            and progress_snaps[0]["status"] == "running"
+            and progress_snaps[-1]["status"] == "done"
+            and progress_snaps[-1]["done_works"] == 1
+            and progress_snaps[-1]["total_works"] == 1
+            and progress_snaps[-1]["done_steps"] == progress_snaps[-1]["total_steps"]
+            and progress_snaps[-1]["nfo_written"] == 2
+            and progress_snaps[-1]["images_downloaded"] == 4,
+            f"snaps={progress_snaps}",
+        )
+
+        # 18.9 一键全流程编排测试（扫描 → 自动匹配 → 安全分流 → 硬链接执行 → 自动刮削；不确定项安全跳过）
+        from app.api import routes_match as rm_mod  # noqa: E402
+        from app.core import pipeline as pipe_mod  # noqa: E402
+        from app.core import scraper as scraper_mod  # noqa: E402
+        from app.store import create_group as create_dir_group  # noqa: E402
+
+        pipe_src = root / "media" / "pipe_in"
+        pipe_out = root / "media" / "pipe_out"
+        (pipe_src / "Frieren").mkdir(parents=True, exist_ok=True)
+        (pipe_src / "MysteryShow").mkdir(parents=True, exist_ok=True)
+        pipe_out.mkdir(parents=True, exist_ok=True)
+        (pipe_src / "Frieren" / "Frieren - 01 [1080p].mkv").write_bytes(b"video-frieren")
+        (pipe_src / "Frieren" / "Frieren - 01 [1080p].sc.ass").write_bytes(b"sub-frieren")
+        (pipe_src / "MysteryShow" / "MysteryShow - 01.mkv").write_bytes(b"video-mystery")
+
+        pipe_group = create_dir_group(
+            {"name": "一键测试组", "source": str(pipe_src), "target": str(pipe_out)}
+        )
+        save_settings(
+            {
+                "providers.tmdb_api_key": "fake-key-for-pipeline",
+                "providers.ai_enabled": False,
+                "execution.transfer_mode": "hardlink",
+                "scraper.enabled": True,
+                "naming.subtitle_mode": "follow",
+            }
+        )
+
+        orig_search = rm_mod._search_tmdb_with_retry
+        orig_apply = rm_mod._apply_meta_with_retry
+        orig_fetch_merged = scraper_mod.fetch_merged_metadata
+        orig_dl = scraper_mod.download_binary
+        try:
+            def _fake_pipe_search(query: str, _key: str, _lang: str) -> list[dict]:
+                if "frieren" in query.lower():
+                    return [
+                        {
+                            "id": 209867,
+                            "media_type": "tv",
+                            "name": "葬送的芙莉莲",
+                            "original_name": "Frieren",
+                            "year": 2023,
+                            "popularity": 99.0,
+                        }
+                    ]
+                return [
+                    {"id": 1001, "media_type": "tv", "name": "未知番A", "original_name": "Alpha", "year": 2020, "popularity": 10.0},
+                    {"id": 1002, "media_type": "tv", "name": "未知番B", "original_name": "Beta", "year": 2020, "popularity": 10.0},
+                ]
+
+            def _fake_pipe_apply(scan_obj, grp, rws, tid, mtype, *, persist=True):
+                meta = {
+                    "tmdb_id": tid,
+                    "media_type": mtype,
+                    "name": "葬送的芙莉莲",
+                    "original_name": "葬送のフリーレン",
+                    "name_source": "zh-CN",
+                    "year": 2023,
+                    "seasons": [{"season_number": 1, "name": "第 1 季", "episode_count": 28}],
+                    "episodes": {"1:1": {"name": "冒险的终点", "air_date": "2023-09-29"}},
+                }
+                return rm_mod._apply_meta(scan_obj, grp, rws, tid, mtype, persist=persist, prefetched_meta=meta)
+
+            def _fake_pipe_scrape_meta(**_kwargs):
+                return {
+                    "tmdb_id": 209867,
+                    "media_type": "tv",
+                    "name": "葬送的芙莉莲",
+                    "original_name": "葬送のフリーレン",
+                    "year": 2023,
+                    "overview": "芙莉莲简介",
+                    "poster_url": "https://img.example/p.jpg",
+                    "fanart_url": "https://img.example/f.jpg",
+                    "seasons": [{"season_number": 1, "poster_url": "https://img.example/s1.jpg"}],
+                    "episodes": {
+                        "1:1": {
+                            "season": 1,
+                            "episode": 1,
+                            "name": "冒险的终点",
+                            "overview": "第一集",
+                            "still_url": "https://img.example/e1.jpg",
+                        }
+                    },
+                }
+
+            rm_mod._search_tmdb_with_retry = _fake_pipe_search
+            rm_mod._apply_meta_with_retry = _fake_pipe_apply
+            scraper_mod.fetch_merged_metadata = _fake_pipe_scrape_meta
+            scraper_mod.download_binary = lambda _url: b"\xff\xd8\xff\xe0JPEG"
+
+            dry_job = pipe_mod.pipeline_manager.start(
+                group_ids=[pipe_group["id"]],
+                transfer_mode="hardlink",
+                scrape=True,
+                use_ai=False,
+                dry_run=True,
+                run_sync=True,
+            )
+            check(
+                "一键全流程预演：识别 1 部可自动整理、1 部待人工跳过，且不改动任何磁盘文件",
+                dry_job["status"] == "done"
+                and dry_job["dry_run"] is True
+                and dry_job["filter_summary"]["ready_works"] == 1
+                and dry_job["filter_summary"]["ready_files"] == 2
+                and dry_job["filter_summary"]["skipped_works"] == 1
+                and not any(pipe_out.rglob("*")),
+                f"dry={dry_job['filter_summary']} out={list(pipe_out.rglob('*'))}",
+            )
+
+            real_job = pipe_mod.pipeline_manager.start(
+                group_ids=[pipe_group["id"]],
+                transfer_mode="hardlink",
+                scrape=True,
+                use_ai=False,
+                dry_run=False,
+                run_sync=True,
+            )
+            frieren_out_dir = pipe_out / "葬送的芙莉莲 (2023)"
+            real_op_prog = real_job.get("operation_progress") or {}
+            real_scrape = (real_op_prog.get("summary") or {}).get("scrape") or {}
+            real_sp = (real_op_prog.get("summary") or {}).get("scrape_progress") or {}
+            check(
+                "一键全流程实跑：确定作品自动硬链接入库+自动刮削完成并上报刮削进度，不确定作品安全留在原地",
+                real_job["status"] == "done"
+                and real_job.get("operation_id")
+                and real_op_prog.get("done") == 2
+                and real_scrape.get("works_scraped") == 1
+                and real_scrape.get("nfo_written") == 2
+                and real_sp.get("status") == "done"
+                and (frieren_out_dir / "tvshow.nfo").is_file()
+                and (frieren_out_dir / "poster.jpg").is_file()
+                and (pipe_src / "Frieren" / "Frieren - 01 [1080p].mkv").is_file()
+                and (pipe_src / "MysteryShow" / "MysteryShow - 01.mkv").is_file()
+                and not any("MysteryShow" in str(p) for p in pipe_out.rglob("*")),
+                f"job={real_job['message']} op={real_op_prog.get('done')} scrape={real_scrape} sp={real_sp}",
+            )
+        finally:
+            rm_mod._search_tmdb_with_retry = orig_search
+            rm_mod._apply_meta_with_retry = orig_apply
+            scraper_mod.fetch_merged_metadata = orig_fetch_merged
+            scraper_mod.download_binary = orig_dl
+
         passed = sum(1 for _, ok, _ in CHECKS if ok)
         total = len(CHECKS)
         print(f"\n结果：{passed}/{total} 通过")

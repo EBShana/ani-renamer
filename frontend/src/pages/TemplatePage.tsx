@@ -267,6 +267,8 @@ interface Props {
   onScan: (payload: ScanPayload) => void;
   onSettingsChanged: () => void;
   settingsVersion: number;
+  focusOperationId?: string | null;
+  onFocusOperationHandled?: () => void;
 }
 
 export default function TemplatePage({
@@ -284,6 +286,8 @@ export default function TemplatePage({
   onScan,
   onSettingsChanged,
   settingsVersion,
+  focusOperationId,
+  onFocusOperationHandled,
 }: Props) {
   const [checkedEntries, setCheckedEntries] = useState<string[]>([]);
   const [filters, setFilters] = useState<ListFilterValue>(EMPTY_FILTER);
@@ -339,6 +343,30 @@ export default function TemplatePage({
   useEffect(() => {
     loadHistory();
   }, []);
+
+  useEffect(() => {
+    if (!focusOperationId) return;
+    let cancelled = false;
+    api
+      .progress(focusOperationId)
+      .then((snap) => {
+        if (cancelled) return;
+        setProgress(snap);
+        void loadHistory();
+        window.requestAnimationFrame(() => {
+          document
+            .getElementById("sec-progress")
+            ?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        });
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        if (!cancelled) onFocusOperationHandled?.();
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [focusOperationId, onFocusOperationHandled]);
 
   const loadHistoryItems = async (operationId: string) => {
     if (historyItems[operationId]) return;
@@ -1213,7 +1241,47 @@ export default function TemplatePage({
 
   const handleScrape = async (operationId: string) => {
     setUndoing(operationId);
+    let polling = false;
+    let timer: number | null = null;
     try {
+      const initial = await api.progress(operationId).catch(() => null);
+      if (initial) {
+        setProgress({
+          ...initial,
+          summary: {
+            ...initial.summary,
+            scrape_progress: {
+              status: "running",
+              total_works: 0,
+              done_works: 0,
+              total_steps: 0,
+              done_steps: 0,
+              nfo_written: 0,
+              images_downloaded: 0,
+              skipped: 0,
+              failed: 0,
+              current_work: "",
+              current_item: "正在准备刮削…",
+            },
+          },
+        });
+        window.requestAnimationFrame(() => {
+          document.getElementById("sec-progress")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        });
+      }
+      timer = window.setInterval(async () => {
+        if (polling) return;
+        polling = true;
+        try {
+          const snap = await api.progress(operationId);
+          setProgress(snap);
+        } catch {
+          // 轮询偶发失败忽略，等下一次刷新
+        } finally {
+          polling = false;
+        }
+      }, 600);
+
       const result = await api.scrapeOperation(operationId);
       const s = result.scrape;
       if (s.works_scraped === 0 && s.failed === 0) {
@@ -1227,10 +1295,13 @@ export default function TemplatePage({
           `刮削完成：${s.works_scraped} 部作品，写入 NFO ${s.nfo_written} 个，下载图片 ${s.images_downloaded} 张`,
         );
       }
+      const latest = await api.progress(operationId).catch(() => null);
+      if (latest) setProgress(latest);
       await loadHistory();
     } catch (error) {
       message.error(`刮削失败：${(error as Error).message}`);
     } finally {
+      if (timer !== null) window.clearInterval(timer);
       setUndoing("");
     }
   };
@@ -1923,37 +1994,154 @@ export default function TemplatePage({
             </Space>
           }
         >
-          <Space direction="vertical" size={8} style={{ width: "100%" }}>
-            <Progress
-              percent={
-                progress.total > 0 ? Math.round((progress.processed / progress.total) * 100) : 0
-              }
-              status={
-                progress.failed > 0 || progress.conflict > 0
+          <Space direction="vertical" size={12} style={{ width: "100%" }}>
+            <div>
+              <Space size={8} style={{ marginBottom: 4 }}>
+                <Text strong style={{ fontSize: 13 }}>
+                  文件整理进度（{progress.summary?.transfer_mode === "hardlink" ? "硬链接" : "移动"}）
+                </Text>
+                <Tag color={OPERATION_STATUS_TAGS[progress.status]?.color} style={{ marginInlineEnd: 0 }}>
+                  {OPERATION_STATUS_TAGS[progress.status]?.label ?? progress.status}
+                </Tag>
+              </Space>
+              <Progress
+                percent={
+                  progress.total > 0 ? Math.round((progress.processed / progress.total) * 100) : 0
+                }
+                status={
+                  progress.failed > 0 || progress.conflict > 0
+                    ? "exception"
+                    : progress.status === "done"
+                      ? "success"
+                      : ACTIVE_STATUSES.includes(progress.status)
+                        ? "active"
+                        : "normal"
+                }
+              />
+              <Space wrap size={16}>
+                <Text>
+                  已完成 {progress.processed} / {progress.total}
+                </Text>
+                <Text type="secondary">
+                  成功 {progress.done} · 跳过 {progress.skipped} · 失败 {progress.failed} · 冲突{" "}
+                  {progress.conflict}
+                  {progress.merged > 0 ? ` · 合并 ${progress.merged}` : ""}
+                </Text>
+                <Text type="secondary">
+                  第 {progress.batch_index} / 共 {progress.batch_count} 批
+                </Text>
+              </Space>
+              <div>
+                <Text type="secondary" ellipsis style={{ maxWidth: "100%" }}>
+                  当前文件：{progress.current_item || "—"}
+                </Text>
+              </div>
+            </div>
+
+            {(() => {
+              const sp = progress.summary?.scrape_progress;
+              const sr = progress.summary?.scrape;
+              if (!sp && !sr) return null;
+              const status = sp?.status ?? (sr && sr.failed > 0 && sr.works_scraped === 0 ? "failed" : "done");
+              const totalWorks = sp?.total_works ?? sr?.works_scraped ?? 0;
+              const doneWorks = sp?.done_works ?? sr?.works_scraped ?? 0;
+              const totalSteps = sp?.total_steps ?? 0;
+              const doneSteps = sp?.done_steps ?? 0;
+              const nfoWritten = sp ? sp.nfo_written : (sr?.nfo_written ?? 0);
+              const imagesDownloaded = sp ? sp.images_downloaded : (sr?.images_downloaded ?? 0);
+              const skippedCount = sp ? sp.skipped : (sr?.skipped ?? 0);
+              const failedCount = sp ? sp.failed : (sr?.failed ?? 0);
+              const percent =
+                status === "pending"
+                  ? 0
+                  : status === "done" || status === "skipped"
+                    ? 100
+                    : totalSteps > 0
+                      ? Math.min(99, Math.round((doneSteps / totalSteps) * 100))
+                      : 0;
+              const barStatus =
+                status === "failed" || failedCount > 0
                   ? "exception"
-                  : progress.status === "done"
+                  : status === "done"
                     ? "success"
-                    : ACTIVE_STATUSES.includes(progress.status)
+                    : status === "running"
                       ? "active"
-                      : "normal"
-              }
-            />
-            <Space wrap size={16}>
-              <Text>
-                已完成 {progress.processed} / {progress.total}
-              </Text>
-              <Text type="secondary">
-                成功 {progress.done} · 跳过 {progress.skipped} · 失败 {progress.failed} · 冲突{" "}
-                {progress.conflict}
-                {progress.merged > 0 ? ` · 合并 ${progress.merged}` : ""}
-              </Text>
-              <Text type="secondary">
-                第 {progress.batch_index} / 共 {progress.batch_count} 批
-              </Text>
-            </Space>
-            <Text type="secondary" ellipsis style={{ maxWidth: "100%" }}>
-              当前文件：{progress.current_item || "—"}
-            </Text>
+                      : "normal";
+              const tagMeta =
+                status === "pending"
+                  ? { color: "default", label: "等待中" }
+                  : status === "running"
+                    ? { color: "processing", label: "刮削中" }
+                    : status === "failed"
+                      ? { color: "red", label: "刮削失败" }
+                      : status === "skipped"
+                        ? { color: "default", label: "无需刮削" }
+                        : failedCount > 0
+                          ? { color: "orange", label: "部分失败" }
+                          : { color: "purple", label: "刮削完成" };
+              const errors = sr?.errors ?? [];
+              return (
+                <div
+                  style={{
+                    paddingTop: 10,
+                    borderTop: "1px dashed var(--ani-border)",
+                  }}
+                >
+                  <Space size={8} style={{ marginBottom: 4 }}>
+                    <Text strong style={{ fontSize: 13 }}>
+                      刮削进度（NFO / 海报 / 背景图 / 剧照）
+                    </Text>
+                    <Tag color={tagMeta.color} style={{ marginInlineEnd: 0 }}>
+                      {tagMeta.label}
+                    </Tag>
+                  </Space>
+                  <Progress
+                    percent={percent}
+                    status={barStatus}
+                    strokeColor={status === "running" ? "#7c3aed" : undefined}
+                  />
+                  <Space wrap size={16}>
+                    {status === "pending" ? (
+                      <Text type="secondary">等待文件整理完成后自动开始刮削</Text>
+                    ) : (
+                      <>
+                        <Text>
+                          已完成作品 {doneWorks} / {totalWorks}
+                        </Text>
+                        <Text type="secondary">
+                          NFO {nfoWritten} · 图片 {imagesDownloaded} · 跳过 {skippedCount} · 失败{" "}
+                          {failedCount}
+                        </Text>
+                        {totalSteps > 0 && (
+                          <Text type="secondary">
+                            进度 {doneSteps} / {totalSteps}
+                          </Text>
+                        )}
+                      </>
+                    )}
+                  </Space>
+                  {(sp?.current_work || sp?.current_item) && (
+                    <div>
+                      <Text type="secondary" ellipsis style={{ maxWidth: "100%" }}>
+                        当前刮削：
+                        {sp.current_work && sp.current_item && !sp.current_item.includes(sp.current_work)
+                          ? `${sp.current_work} · ${sp.current_item}`
+                          : sp.current_item || sp.current_work}
+                      </Text>
+                    </div>
+                  )}
+                  {errors.length > 0 && status !== "running" && (
+                    <Alert
+                      type="warning"
+                      showIcon
+                      style={{ marginTop: 8 }}
+                      message={`刮削有 ${failedCount} 项失败`}
+                      description={errors.slice(0, 3).join("；")}
+                    />
+                  )}
+                </div>
+              );
+            })()}
             {progress.summary?.resolution && !ACTIVE_STATUSES.includes(progress.status) && (
               <Alert
                 type={progress.status === "conflict" ? "warning" : "success"}

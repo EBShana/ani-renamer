@@ -440,6 +440,20 @@ export interface ResolveResponse {
   skipped_unknown: string[];
 }
 
+export interface ScrapeProgress {
+  status: "pending" | "running" | "done" | "failed" | "skipped" | string;
+  total_works: number;
+  done_works: number;
+  total_steps: number;
+  done_steps: number;
+  nfo_written: number;
+  images_downloaded: number;
+  skipped: number;
+  failed: number;
+  current_work?: string;
+  current_item?: string;
+}
+
 export interface OperationRecord {
   id: string;
   scan_id: string | null;
@@ -467,6 +481,7 @@ export interface OperationRecord {
       failed: number;
       errors?: string[];
     };
+    scrape_progress?: ScrapeProgress;
   };
   created_at: string;
   undone_at: string | null;
@@ -1216,4 +1231,59 @@ export interface IntegrationJob {
   };
   created_at: string;
   updated_at: string;
+}
+
+export interface PipelineSkippedItem {
+  title: string;
+  category: "unassigned" | "unmatched" | "season_pending" | "conflict" | "collection" | string;
+  reason: string;
+  count: number;
+}
+
+export interface PipelineRunRequest {
+  group_ids: string[];
+  naming_preset_id?: string | null;
+  transfer_mode?: "move" | "hardlink";
+  scrape?: boolean;
+  use_ai?: boolean;
+  dry_run?: boolean;
+}
+
+export interface PipelineJob {
+  job_id: string;
+  status: "running" | "done" | "failed" | "cancelled" | string;
+  stage: "scan" | "match" | "filter" | "execute" | "scrape" | "done" | string;
+  group_ids: string[];
+  dry_run: boolean;
+  transfer_mode: "move" | "hardlink" | string;
+  scrape: boolean;
+  use_ai: boolean;
+  scan_id: string | null;
+  operation_id: string | null;
+  scan_stats: {
+    total_files?: number;
+    video_count?: number;
+    works_count?: number;
+    unassigned_count?: number;
+  };
+  match_progress: {
+    total_groups?: number;
+    done_groups?: number;
+    auto_matched?: number;
+    ai_matched?: number;
+    need_manual?: number;
+    current_work?: string;
+  };
+  filter_summary: {
+    ready_works?: number;
+    ready_entries?: number;
+    ready_files?: number;
+    skipped_works?: number;
+    skipped_items?: PipelineSkippedItem[];
+  };
+  operation_progress: OperationProgress | null;
+  error: string;
+  message: string;
+  started_at: string;
+  finished_at: string | null;
 }

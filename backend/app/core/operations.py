@@ -516,9 +516,16 @@ class OperationManager:
             else bool(settings_now.get("scraper.enabled"))
         )
         if should_scrape:
+            def _report_scrape(snap: dict) -> None:
+                update_operation_summary(operation_id, {"scrape_progress": snap})
+
             try:
                 scrape_res = scrape_operation(
-                    operation_now, scan, settings_now, get_media_root()
+                    operation_now,
+                    scan,
+                    settings_now,
+                    get_media_root(),
+                    progress_callback=_report_scrape,
                 )
                 known_scraped = list(op_summary.get("scraped_files") or [])
                 for fpath in scrape_res.get("files_written") or []:
@@ -541,7 +548,29 @@ class OperationManager:
             except Exception as exc:
                 update_operation_summary(
                     operation_id,
-                    {"scrape": {"works_scraped": 0, "nfo_written": 0, "images_downloaded": 0, "skipped": 0, "failed": 1, "errors": [str(exc)]}},
+                    {
+                        "scrape": {
+                            "works_scraped": 0,
+                            "nfo_written": 0,
+                            "images_downloaded": 0,
+                            "skipped": 0,
+                            "failed": 1,
+                            "errors": [str(exc)],
+                        },
+                        "scrape_progress": {
+                            "status": "failed",
+                            "total_works": 0,
+                            "done_works": 0,
+                            "total_steps": 0,
+                            "done_steps": 0,
+                            "nfo_written": 0,
+                            "images_downloaded": 0,
+                            "skipped": 0,
+                            "failed": 1,
+                            "current_work": "",
+                            "current_item": str(exc),
+                        },
+                    },
                 )
         finalize_operation(operation_id, status, build_summary(operation_id, policy, groups))
         # 第 5 步：成功的条目移出预览清单，失败 / 跳过 / 冲突的留在原处并带上原因
@@ -581,6 +610,30 @@ class OperationManager:
 
         try:
             set_operation_status(operation_id, "running")
+            will_scrape = (
+                bool(summary.get("scrape_requested"))
+                if "scrape_requested" in summary and summary.get("scrape_requested") is not None
+                else bool(settings_now.get("scraper.enabled"))
+            )
+            if will_scrape:
+                update_operation_summary(
+                    operation_id,
+                    {
+                        "scrape_progress": {
+                            "status": "pending",
+                            "total_works": 0,
+                            "done_works": 0,
+                            "total_steps": 0,
+                            "done_steps": 0,
+                            "nfo_written": 0,
+                            "images_downloaded": 0,
+                            "skipped": 0,
+                            "failed": 0,
+                            "current_work": "",
+                            "current_item": "等待文件整理完成后开始刮削",
+                        }
+                    },
+                )
             while True:
                 if self._cancel.is_set():
                     self._mark_cancelled(operation_id)

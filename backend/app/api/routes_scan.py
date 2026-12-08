@@ -78,10 +78,8 @@ def create_scan(payload: ScanRequest) -> dict:
         result = scan_groups(groups, get_media_root(), settings, rules)
     except ScanError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    # 第 3 步：扫描后立刻做“作品识别”，并套用用户记住的指派映射与别名
-    apply_identification(result, list_assignments(), settings, list_aliases())
-    # 记住过的特典目录归属直接复用，不用再次确认
-    apply_special_memory(result, list_special_memory())
+    # 第 3 步：扫描后立刻做“作品识别”（只按当前目录结构与手动指派规则，不套用历史匹配记忆）
+    apply_identification(result, list_assignments(), settings, [])
     # 第 7 步：识别完成后，再按「目录组 + 子目录」尝试缓存自动套用；
     # 缓存为空或设置里关闭自动套用时直接跳过，现有扫描结果不变。
     auto_apply_scan(result, load_preset(None), settings)
@@ -161,8 +159,7 @@ def rescan_scan(scan_id: str, payload: RescanRequest) -> dict:
         result = scan_groups(groups, get_media_root(), settings, list_rules())
     except ScanError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    apply_identification(result, list_assignments(), settings, list_aliases())
-    apply_special_memory(result, list_special_memory())
+    apply_identification(result, list_assignments(), settings, [])
     # 重扫同样要尝试缓存自动套用，规则与首次扫描一致
     auto_apply_scan(result, load_preset(None), settings)
     init_queue(result)

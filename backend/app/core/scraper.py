@@ -9,12 +9,14 @@
 from __future__ import annotations
 
 import re
+import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, Callable
 
 from .executor import is_within
 from .lexicon import SPECIAL_SEASON_FOLDER_NAMES
+from .preview_helpers import _season_override_for
 from .throttle import item_delay_ms as configured_item_delay_ms, sleep_jitter_ms
 from .metadata import (
     MetadataError,
@@ -487,6 +489,7 @@ def scrape_work(
     settings: dict[str, Any],
     boundary: Path | None = None,
     downloader: Callable[[str], bytes] = download_binary,
+    step_callback: Callable[[str, str, str], None] | None = None,
 ) -> dict[str, Any]:
     """为单个作品目录写出 NFO 与图片，返回统计与实际写出的文件列表。"""
     write_nfo = bool(settings.get("scraper.write_nfo", True))
@@ -522,6 +525,11 @@ def scrape_work(
             stats["failed"] += 1
             if err:
                 stats["errors"].append(err)
+        if step_callback is not None:
+            try:
+                step_callback(kind, path.name, status)
+            except Exception:
+                pass
 
     if dl_poster and meta.get("poster_url"):
         p = show_root / "poster.jpg"
@@ -671,16 +679,47 @@ def fetch_merged_metadata(
     )
 
 
+def _estimate_work_steps(bucket: dict, settings: dict[str, Any]) -> int:
+    """预估单个作品的刮削步骤数（拉元数据 + NFO + 海报/背景图/季海报/剧照），供进度条计算百分比。"""
+    write_nfo = bool(settings.get("scraper.write_nfo", True))
+    dl_poster = bool(settings.get("scraper.download_poster", True))
+    dl_fanart = bool(settings.get("scraper.download_fanart", True))
+    dl_season_poster = bool(settings.get("scraper.download_season_poster", True))
+    dl_ep_thumb = bool(settings.get("scraper.download_episode_thumb", True))
+    entries = bucket.get("entries") or []
+    steps = 1  # 拉取元数据
+    if dl_poster:
+        steps += 1
+    if dl_fanart:
+        steps += 1
+    if bucket.get("media_type") == "movie":
+        if write_nfo:
+            steps += max(1, len(entries))
+        return steps
+    if write_nfo:
+        steps += 1  # tvshow.nfo
+    ep_entries = [e for e in entries if _to_int(e.get("episode")) is not None]
+    if write_nfo:
+        steps += len(ep_entries)
+    if dl_ep_thumb:
+        steps += len(ep_entries)
+    if dl_season_poster:
+        steps += len(bucket.get("seasons") or set())
+    return max(steps, 1)
+
+
 def scrape_operation(
     operation: dict,
     scan: dict | None,
     settings: dict[str, Any],
     media_root: Path,
-    downloader: Callable[[str], bytes] = download_binary,
+    downloader: Callable[[str], bytes] | None = None,
     meta_fetcher: Callable[..., dict] | None = None,
+    progress_callback: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """对一次已完成的执行记录里已落盘的视频条目进行本地刮削。"""
     fetcher = meta_fetcher or fetch_merged_metadata
+    dl = downloader or download_binary
     files_by_id = {
         str(row.get("id") or ""): row
         for row in ((scan or {}).get("files") or [])
@@ -691,6 +730,9 @@ def scrape_operation(
         for g in ((operation.get("summary") or {}).get("groups") or [])
         if isinstance(g, dict)
     }
+
+    season_state = (scan or {}).get("season_state")
+    season_state = season_state if isinstance(season_state, dict) else {}
 
     # 按 (show_root, media_type, tmdb_id, bangumi_id) 聚合本次执行落盘的视频文件
     buckets: dict[tuple, dict] = {}
@@ -708,37 +750,53 @@ def scrape_operation(
         row = files_by_id.get(str(item.get("file_id") or "")) or {}
         match = row.get("match") if isinstance(row.get("match"), dict) else {}
         fields = row.get("fields") if isinstance(row.get("fields"), dict) else {}
-        tmdb_id = match.get("tmdb_id")
-        bgm_id = match.get("bangumi_id")
+        tmdb_id = _to_int(match.get("tmdb_id") or fields.get("tmdb_id"))
+        bgm_id = _to_int(match.get("bangumi_id") or fields.get("bangumi_id"))
         if not tmdb_id and not bgm_id:
             continue
         kind = str(row.get("kind") or "episode")
-        media_type = str(match.get("media_type") or ("movie" if kind == "movie" else "tv"))
+        media_type = str(
+            match.get("media_type")
+            or fields.get("media_type")
+            or ("movie" if kind == "movie" else "tv")
+        )
         gid = str(item.get("group_id") or "")
         boundary = group_targets.get(gid, media_root)
         show_root = infer_show_root(target_path, boundary, media_type)
-        key = (str(show_root), media_type, int(tmdb_id) if tmdb_id else 0, int(bgm_id) if bgm_id else 0)
+        key = (str(show_root), media_type, tmdb_id or 0, bgm_id or 0)
         bucket = buckets.setdefault(
             key,
             {
                 "show_root": show_root,
                 "boundary": boundary,
                 "media_type": media_type,
-                "tmdb_id": int(tmdb_id) if tmdb_id else None,
-                "bangumi_id": int(bgm_id) if bgm_id else None,
+                "tmdb_id": tmdb_id,
+                "bangumi_id": bgm_id,
                 "seasons": set(),
                 "entries": [],
             },
         )
-        season_val = _to_int(fields.get("season"))
+        override_season = _season_override_for(row, season_state) if kind == "episode" else None
+        season_val = (
+            override_season
+            if isinstance(override_season, int)
+            else _to_int(fields.get("season"))
+        )
+        if season_val is None:
+            season_val = _to_int(row.get("season"))
         if season_val is None:
             season_val = 0 if kind == "special" else 1
+        ep_val = _to_int(fields.get("episode"))
+        if ep_val is None:
+            ep_val = _to_int(row.get("episode"))
+        if ep_val is None and kind == "special":
+            ep_val = _to_int(fields.get("special_no")) or _to_int(row.get("special_no"))
         bucket["seasons"].add(season_val)
         bucket["entries"].append(
             {
                 "target_path": str(target_path),
                 "season": season_val,
-                "episode": _to_int(fields.get("episode")),
+                "episode": ep_val,
                 "kind": kind,
                 "ep_title": str(fields.get("ep_title") or ""),
             }
@@ -754,12 +812,72 @@ def scrape_operation(
         "errors": [],
     }
     if not buckets:
+        if progress_callback is not None:
+            progress_callback(
+                {
+                    "status": "skipped",
+                    "total_works": 0,
+                    "done_works": 0,
+                    "total_steps": 0,
+                    "done_steps": 0,
+                    "nfo_written": 0,
+                    "images_downloaded": 0,
+                    "skipped": 0,
+                    "failed": 0,
+                    "current_work": "",
+                    "current_item": "没有已匹配作品需要刮削",
+                }
+            )
         return total
 
-    for bucket in buckets.values():
+    bucket_list = list(buckets.values())
+    work_estimates = [_estimate_work_steps(b, settings) for b in bucket_list]
+    total_works = len(bucket_list)
+    total_steps = sum(work_estimates)
+    done_works = 0
+    done_steps = 0
+    live_nfo = 0
+    live_img = 0
+    live_skip = 0
+    live_fail = 0
+    last_emit = 0.0
+
+    def emit(status: str, current_work: str, current_item: str, force: bool = False) -> None:
+        nonlocal last_emit
+        if progress_callback is None:
+            return
+        now = time.monotonic()
+        if not force and (now - last_emit) < 0.25:
+            return
+        last_emit = now
+        try:
+            progress_callback(
+                {
+                    "status": status,
+                    "total_works": total_works,
+                    "done_works": done_works,
+                    "total_steps": total_steps,
+                    "done_steps": min(done_steps, total_steps),
+                    "nfo_written": live_nfo,
+                    "images_downloaded": live_img,
+                    "skipped": live_skip,
+                    "failed": live_fail,
+                    "current_work": current_work,
+                    "current_item": current_item,
+                }
+            )
+        except Exception:
+            pass
+
+    emit("running", bucket_list[0]["show_root"].name, "开始刮削…", force=True)
+
+    for bucket, est_steps in zip(bucket_list, work_estimates):
+        work_name = bucket["show_root"].name
+        work_start_steps = done_steps
         seasons = sorted(bucket["seasons"])
         non_zero = [s for s in seasons if s > 0]
         season_for_bgm = non_zero[0] if len(non_zero) == 1 else (seasons[0] if seasons else 1)
+        emit("running", work_name, f"拉取元数据：{work_name}", force=True)
         try:
             meta = fetcher(
                 tmdb_id=bucket["tmdb_id"],
@@ -769,13 +887,31 @@ def scrape_operation(
                 settings=settings,
                 season_for_bgm=season_for_bgm,
             )
+            done_steps += 1
+            emit("running", work_name, f"元数据已获取，写入 NFO 与图片…")
+
+            def on_step(kind: str, filename: str, st: str) -> None:
+                nonlocal done_steps, live_nfo, live_img, live_skip, live_fail
+                done_steps = min(work_start_steps + est_steps, done_steps + 1)
+                if st == "written":
+                    if kind == "nfo":
+                        live_nfo += 1
+                    else:
+                        live_img += 1
+                elif st == "skipped":
+                    live_skip += 1
+                else:
+                    live_fail += 1
+                emit("running", work_name, filename)
+
             res = scrape_work(
                 show_root=bucket["show_root"],
                 meta=meta,
                 video_entries=bucket["entries"],
                 settings=settings,
                 boundary=bucket["boundary"],
-                downloader=downloader,
+                downloader=dl,
+                step_callback=on_step,
             )
             total["works_scraped"] += 1
             total["nfo_written"] += res["nfo_written"]
@@ -786,8 +922,19 @@ def scrape_operation(
             total["errors"].extend(res["errors"])
         except (MetadataError, OSError) as exc:
             total["failed"] += 1
-            total["errors"].append(f"{bucket['show_root'].name} 刮削失败：{exc}")
+            live_fail += 1
+            total["errors"].append(f"{work_name} 刮削失败：{exc}")
+        done_works += 1
+        # 本作品结束后对齐预估步数，避免某些图片缺失 URL 导致进度条停在 95%
+        done_steps = max(done_steps, work_start_steps + est_steps)
+        emit("running", work_name, f"已完成：{work_name}", force=True)
 
+    final_status = (
+        "failed"
+        if total["works_scraped"] == 0 and total["failed"] > 0
+        else "done"
+    )
+    emit(final_status, "", "", force=True)
     return total
 
 

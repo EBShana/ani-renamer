@@ -21,6 +21,7 @@ import {
   LinkOutlined,
   PlayCircleOutlined,
   RobotOutlined,
+  ThunderboltOutlined,
 } from "@ant-design/icons";
 import type { ColumnsType } from "antd/es/table";
 import { api } from "../api";
@@ -74,6 +75,8 @@ interface Props {
   queue: QueueView | null;
   onScan: (payload: ScanPayload | null) => void;
   onNext: () => void;
+  onStartAutoFlow: (groupIds: string[]) => void;
+  autoFlowRunning?: boolean;
   reloadQueue: () => Promise<void>;
   workflowPresets: WorkflowPreset[];
   workflowPresetId: string | null;
@@ -91,6 +94,8 @@ export default function ScanPage({
   queue,
   onScan,
   onNext,
+  onStartAutoFlow,
+  autoFlowRunning = false,
   reloadQueue,
   workflowPresets,
   workflowPresetId,
@@ -762,6 +767,16 @@ export default function ScanPage({
               >
                 开始扫描选中的目录组
               </Button>
+              <Tooltip title="按正常流程自动推进「1. 扫描 → 2. 匹配作品 → 3. 模板与预览 → 执行与刮削」，哪步需要人工确认就停在哪一步">
+                <Button
+                  icon={<ThunderboltOutlined />}
+                  loading={autoFlowRunning}
+                  disabled={scanning || groups.length === 0 || selected.length === 0}
+                  onClick={() => onStartAutoFlow(selected)}
+                >
+                  一键全流程
+                </Button>
+              </Tooltip>
               {scan && (
                 <Button onClick={() => onScan(null)} disabled={scanning}>
                   清空扫描结果

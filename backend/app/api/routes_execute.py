@@ -763,7 +763,17 @@ def scrape_history(operation_id: str) -> dict:
     scan_id = str(operation.get("scan_id") or "")
     scan = get_scan(scan_id) if scan_id else None
     settings = load_settings()
-    result = scrape_operation(operation, scan, settings, get_media_root())
+
+    def _report_scrape(snap: dict) -> None:
+        update_operation_summary(operation_id, {"scrape_progress": snap})
+
+    result = scrape_operation(
+        operation,
+        scan,
+        settings,
+        get_media_root(),
+        progress_callback=_report_scrape,
+    )
     summary = operation.get("summary") or {}
     known_scraped = list(summary.get("scraped_files") or [])
     for fpath in result.get("files_written") or []:

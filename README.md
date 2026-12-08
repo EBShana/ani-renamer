@@ -52,6 +52,12 @@ docker compose up -d --build
 
 配置文件可手工编辑，改完重启容器生效。
 
+## 外部软件联动（类 Radarr / 下载器集成）
+
+支持通过 HTTP API + API Key + Webhook 与外部内容库管理软件或下载器联动，传入路径与 TMDB / Bangumi ID 即可自动完成匹配、硬链接/移动重命名与本地 NFO/海报/剧照刮削。
+
+详细接口说明、字段表与代码示例见 [INTEGRATION.md](INTEGRATION.md)。
+
 ## 开发
 
 见 [AGENTS.md](AGENTS.md)，里面有完整的架构、数据流、接口与开发约定说明。

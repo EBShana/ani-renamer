@@ -1204,6 +1204,21 @@ export interface IntegrationApiKeyStatus {
   masked: string;
 }
 
+export interface IntegrationWorkflowPresetSummary {
+  id: string;
+  name: string;
+  naming_preset_id: string;
+  transfer_mode: string;
+  scraper_enabled: boolean;
+  is_default: boolean;
+}
+
+export interface IntegrationConfig {
+  default_workflow_preset_id: string;
+  default_workflow_preset_name: string;
+  workflow_presets?: IntegrationWorkflowPresetSummary[];
+}
+
 export interface IntegrationTarget {
   original_path: string;
   target_path: string;

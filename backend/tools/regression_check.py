@@ -5566,6 +5566,158 @@ def main() -> int:
             scraper_mod.resolve_tmdb_from_bangumi = orig_res_tmdb
             scraper_mod.fetch_tv_full = orig_fetch_tv_full
 
+        # 18.11 外部联动独立工作流预设（网页端默认工作流预设 + 请求级 workflow_preset_id，不改动全局设置）
+        from app.api.routes_integration import (  # noqa: E402
+            IntegrationConfigPayload,
+            integration_config as route_integ_config,
+            update_integration_config as route_update_integ_config,
+        )
+        from app.api.routes_presets import remove_workflow_preset as route_remove_wf_preset  # noqa: E402
+        from app.config import read_integration_workflow_preset_id  # noqa: E402
+        from app.store import create_naming_preset, create_workflow_preset  # noqa: E402
+
+        orig_global_mode = load_settings().get("execution.transfer_mode")
+        ext_naming = create_naming_preset(
+            {
+                "name": "外部专用命名模板",
+                "templates": {
+                    "episode": {"pattern": "[EXT] {series} - S{season:02}E{episode:02}"},
+                    "special": {"pattern": "[EXT] {series} - {special_type}{special_no}"},
+                    "movie": {"pattern": "[EXT] {series} ({year})"},
+                },
+                "options": {"subtitle_mode": "follow"},
+            }
+        )
+        ext_wf_default = create_workflow_preset(
+            {
+                "name": "外部默认云盘工作流",
+                "naming_preset_id": ext_naming["id"],
+                "options": {
+                    "transfer_mode": "move",
+                    "scraper_enabled": False,
+                    "conflict_policy": "skip",
+                },
+            }
+        )
+        ext_wf_req = create_workflow_preset(
+            {
+                "name": "外部按请求硬链接工作流",
+                "naming_preset_id": ext_naming["id"],
+                "options": {
+                    "transfer_mode": "hardlink",
+                    "scraper_enabled": False,
+                    "conflict_policy": "skip",
+                },
+            }
+        )
+
+        saved_cfg = route_update_integ_config(
+            IntegrationConfigPayload(default_workflow_preset_id=ext_wf_default["id"])
+        )
+        read_cfg = route_integ_config()
+
+        task_wf_def = radar_dl / "ani-radar" / "task-wf-default"
+        task_wf_def.mkdir(parents=True, exist_ok=True)
+        (task_wf_def / "WfShow - 01.mkv").write_bytes(b"wf-def")
+        wf_def_res = ext_run_ingest(
+            path=str(task_wf_def),
+            tmdb_id=777010,
+            media_type="tv",
+            season=1,
+            group_id=radar_group["id"],
+            meta_fetcher=lambda **_kw: {
+                "source": "tmdb",
+                "tmdb_id": 777010,
+                "media_type": "tv",
+                "name": "外部默认预设番",
+                "original_name": "WfShow",
+                "year": 2025,
+                "episodes": {},
+                "seasons": [],
+            },
+        )
+        check(
+            "外部独立工作流预设（默认项）：自动生效 move + 关联命名模板，且不改动全局设置",
+            saved_cfg["default_workflow_preset_id"] == ext_wf_default["id"]
+            and read_cfg["default_workflow_preset_id"] == ext_wf_default["id"]
+            and wf_def_res["status"] == "done"
+            and wf_def_res["transfer_mode"] == "move"
+            and wf_def_res["workflow_preset_id"] == ext_wf_default["id"]
+            and wf_def_res["naming_preset_id"] == ext_naming["id"]
+            and "[EXT] 外部默认预设番 - S01E01.mkv" in wf_def_res["targets"][0]["target_path"]
+            and not task_wf_def.exists()
+            and load_settings().get("execution.transfer_mode") == orig_global_mode,
+            f"res={wf_def_res.get('transfer_mode')} target={wf_def_res.get('targets')} global={load_settings().get('execution.transfer_mode')}",
+        )
+
+        # 请求级 workflow_preset_id 覆盖外部默认预设；单次显式 transfer_mode 覆盖 workflow_preset_id
+        task_wf_req = radar_dl / "ani-radar" / "task-wf-req"
+        task_wf_req.mkdir(parents=True, exist_ok=True)
+        (task_wf_req / "WfReq - 01.mkv").write_bytes(b"wf-req")
+        wf_req_res = ext_run_ingest(
+            path=str(task_wf_req),
+            tmdb_id=777011,
+            media_type="tv",
+            season=1,
+            group_id=radar_group["id"],
+            workflow_preset_id=ext_wf_req["id"],
+            meta_fetcher=lambda **_kw: {
+                "source": "tmdb",
+                "tmdb_id": 777011,
+                "media_type": "tv",
+                "name": "外部请求预设番",
+                "original_name": "WfReq",
+                "year": 2025,
+                "episodes": {},
+                "seasons": [],
+            },
+        )
+        bad_wf_status = 0
+        try:
+            ext_run_ingest(
+                path=str(task_wf_req),
+                tmdb_id=777011,
+                workflow_preset_id="wf-not-exist",
+            )
+        except integ_mod.IntegrationError as exc:
+            bad_wf_status = exc.status_code
+
+        # 删除已绑定的外部默认工作流预设时，配置自动清空回退全局设置
+        route_remove_wf_preset(ext_wf_default["id"])
+        check(
+            "外部独立工作流预设（请求覆盖 / 404 校验 / 删除自动清空）：全部符合优先级预期",
+            wf_req_res["status"] == "done"
+            and wf_req_res["transfer_mode"] == "hardlink"
+            and wf_req_res["workflow_preset_id"] == ext_wf_req["id"]
+            and (task_wf_req / "WfReq - 01.mkv").is_file()
+            and bad_wf_status == 404
+            and read_integration_workflow_preset_id() == "",
+            f"req_mode={wf_req_res.get('transfer_mode')} bad={bad_wf_status} after_del={read_integration_workflow_preset_id()!r}",
+        )
+
+        # 18.12 命名模板校验接口返回实时渲染预览（正片 / 特典 / 剧场版）
+        from app.api.routes_presets import ValidateRequest, validate as route_validate_tpl  # noqa: E402
+
+        val_ep = route_validate_tpl(
+            ValidateRequest(pattern="{series} - S{season:02}E{episode:02} [{resolution}]", kind="episode")
+        )
+        val_sp = route_validate_tpl(
+            ValidateRequest(pattern="{series} - {special_type}{special_no}", kind="special")
+        )
+        val_mv = route_validate_tpl(
+            ValidateRequest(pattern="{series} ({year}) [{resolution}]", kind="movie")
+        )
+        check(
+            "命名模板编辑预览：/templates/validate 为正片/特典/剧场版返回渲染文件名与路径",
+            val_ep["rendered"] == "葬送的芙莉莲 - S01E01 [1080p].mkv"
+            and "Season 01/" in val_ep["rendered_path"]
+            and val_sp["rendered"] == "葬送的芙莉莲 - NCOP1.mkv"
+            and "Season 00/" in val_sp["rendered_path"]
+            and val_mv["rendered"] == "铃芽之旅 (2022) [1080p].mkv"
+            and val_mv["rendered_path"].startswith("铃芽之旅 (2022)/"),
+            f"ep={val_ep} sp={val_sp} mv={val_mv}",
+        )
+
         passed = sum(1 for _, ok, _ in CHECKS if ok)
         total = len(CHECKS)
         print(f"\n结果：{passed}/{total} 通过")

@@ -294,9 +294,16 @@ export default function TemplatePage({
   const [draft, setDraft] = useState<NamingPreset | null>(null);
   const [kind, setKind] = useState<Kind>("episode");
   const [fields, setFields] = useState<FieldPayload | null>(null);
-  const [validation, setValidation] = useState<{ errors: string[]; warnings: string[] }>({
+  const [validation, setValidation] = useState<{
+    errors: string[];
+    warnings: string[];
+    rendered?: string;
+    rendered_path?: string;
+  }>({
     errors: [],
     warnings: [],
+    rendered: "",
+    rendered_path: "",
   });
   const [preview, setPreview] = useState<PreviewResponse | null>(null);
   // 预览页默认看目录树，切到列表只是换展示，不重新请求、不改筛选
@@ -495,29 +502,43 @@ export default function TemplatePage({
     [draft?.templates],
   );
 
+  const validateReqRef = useRef(0);
+  const currentPattern = draft?.templates[kind]?.pattern ?? "";
+  const currentOutputMode = draft?.templates[kind]?.output_mode ?? "filename";
+
+  useEffect(() => {
+    if (!draft) return;
+    const seq = ++validateReqRef.current;
+    const timer = window.setTimeout(async () => {
+      try {
+        const checked = await api.validate(currentPattern, currentOutputMode, kind);
+        if (seq !== validateReqRef.current) return;
+        setValidation(checked);
+      } catch {
+        // 校验失败时保留上次状态，不打断编辑
+      }
+    }, 180);
+    return () => window.clearTimeout(timer);
+  }, [draftId, currentPattern, currentOutputMode, kind, configValues]);
+
   useEffect(() => {
     if (!draft) return;
     const seq = ++previewReqRef.current;
     const timer = window.setTimeout(async () => {
-      const template = draft.templates[kind];
       setLoading(true);
       try {
-        const [checked, result] = await Promise.all([
-          api.validate(template.pattern, template.output_mode),
-          api.preview({
-            scan_id: scan?.scan_id,
-            naming_preset_id: draft.id,
-            templates: draft.templates,
-            file_ids: hasQueue
-              ? previewEntries.flatMap((entry) => (entry.is_folder ? [] : entry.file_ids))
-              : undefined,
-            folder_ids: hasQueue
-              ? previewEntries.filter((entry) => entry.is_folder).map((entry) => entry.folder_key || "")
-              : undefined,
-          }),
-        ]);
+        const result = await api.preview({
+          scan_id: scan?.scan_id,
+          naming_preset_id: draft.id,
+          templates: draft.templates,
+          file_ids: hasQueue
+            ? previewEntries.flatMap((entry) => (entry.is_folder ? [] : entry.file_ids))
+            : undefined,
+          folder_ids: hasQueue
+            ? previewEntries.filter((entry) => entry.is_folder).map((entry) => entry.folder_key || "")
+            : undefined,
+        });
         if (seq !== previewReqRef.current) return;
-        setValidation(checked);
         setPreview(result);
         const pendingExplain = explainFilesRef.current;
         if (pendingExplain && pendingExplain.length) {
@@ -1554,6 +1575,80 @@ export default function TemplatePage({
               <Text type="secondary" style={{ fontSize: 12 }}>
                 只编辑文件名；目录按规范自动生成。支持 {"{变量}"} 与 {"{变量:02}"} 补零，空值自动折叠。
               </Text>
+            </div>
+            <div
+              style={{
+                marginTop: 10,
+                padding: "10px 12px",
+                borderRadius: 8,
+                background: "var(--ani-subtle-bg)",
+                border: "1px solid var(--ani-border)",
+              }}
+            >
+              <Space size={6} align="center" style={{ marginBottom: 6 }}>
+                <Text strong style={{ fontSize: 12 }}>
+                  模板效果预览
+                </Text>
+                <Tag color="blue" style={{ marginInlineEnd: 0, fontSize: 11 }}>
+                  {KIND_TABS.find((item) => item.key === kind)?.label ?? "正片"}示例
+                </Tag>
+              </Space>
+              {validation.rendered ? (
+                <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                  <div
+                    className="mono"
+                    style={{ fontSize: 13, fontWeight: 600, wordBreak: "break-all" }}
+                  >
+                    {validation.rendered}
+                  </div>
+                  {validation.rendered_path && (
+                    <Text
+                      type="secondary"
+                      className="mono"
+                      style={{ fontSize: 11.5, wordBreak: "break-all" }}
+                    >
+                      输出路径：{validation.rendered_path}
+                    </Text>
+                  )}
+                </div>
+              ) : (
+                <Text type="secondary" style={{ fontSize: 12 }}>
+                  {validation.errors.length > 0 ? "模板存在错误，修正后显示预览效果" : "输入模板后自动显示效果预览"}
+                </Text>
+              )}
+              {(() => {
+                const liveRow = !preview?.is_sample
+                  ? (preview?.rows ?? []).find(
+                      (row) =>
+                        row.category === "video" &&
+                        row.kind === kind &&
+                        row.action === "rename" &&
+                        row.new_name,
+                    )
+                  : undefined;
+                if (!liveRow) return null;
+                return (
+                  <div
+                    style={{
+                      marginTop: 8,
+                      paddingTop: 8,
+                      borderTop: "1px dashed var(--ani-border)",
+                    }}
+                  >
+                    <Space size={6} align="center" style={{ marginBottom: 2 }}>
+                      <Tag color="green" style={{ marginInlineEnd: 0, fontSize: 11 }}>
+                        当前扫描样例
+                      </Tag>
+                      <Text
+                        className="mono"
+                        style={{ fontSize: 12, wordBreak: "break-all" }}
+                      >
+                        {liveRow.new_name}
+                      </Text>
+                    </Space>
+                  </div>
+                );
+              })()}
             </div>
             {validation.errors.length > 0 && (
               <Alert

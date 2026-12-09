@@ -56,13 +56,17 @@ def validate_groups(groups: list[dict], media_root: Path) -> list[str]:
             continue
         source = _resolve(source_text)
         target = _resolve(target_text)
-        if not is_under(source, media_root):
+        if source == source.parent:
+            errors.append(f"「{name}」的源目录不能直接设为系统根目录 {source}，请选择具体的媒体文件夹")
+        elif not is_under(source, media_root):
             errors.append(f"「{name}」的源目录必须位于媒体根目录 {media_root} 内")
         elif not source.exists():
             errors.append(f"「{name}」的源目录不存在：{source_text}")
         elif not source.is_dir():
             errors.append(f"「{name}」的源目录不是文件夹：{source_text}")
-        if not is_under(target, media_root):
+        if target == target.parent:
+            errors.append(f"「{name}」的目标目录不能直接设为系统根目录 {target}，请选择具体的媒体文件夹")
+        elif not is_under(target, media_root):
             errors.append(f"「{name}」的目标目录必须位于媒体根目录 {media_root} 内")
         roots.append((group_id, name, "源目录", source))
         roots.append((group_id, name, "目标目录", target))

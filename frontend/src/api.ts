@@ -649,10 +649,15 @@ export const api = {
       body: JSON.stringify({ choices, confirm_overwrite: confirmOverwrite }),
     }),
 
-  validate: (pattern: string, output_mode: string) =>
-    request<{ errors: string[]; warnings: string[] }>("/templates/validate", {
+  validate: (pattern: string, output_mode: string, kind = "episode") =>
+    request<{
+      errors: string[];
+      warnings: string[];
+      rendered?: string;
+      rendered_path?: string;
+    }>("/templates/validate", {
       method: "POST",
-      body: JSON.stringify({ pattern, output_mode }),
+      body: JSON.stringify({ pattern, output_mode, kind }),
     }),
 
   fields: () => request<FieldPayload>("/fields"),
@@ -723,6 +728,15 @@ export const api = {
   deleteIntegrationApiKey: () =>
     request<import("./types").IntegrationApiKeyStatus>("/integration/api-key", {
       method: "DELETE",
+    }),
+
+  integrationConfig: () =>
+    request<import("./types").IntegrationConfig>("/integration/config"),
+
+  updateIntegrationConfig: (default_workflow_preset_id: string) =>
+    request<import("./types").IntegrationConfig>("/integration/config", {
+      method: "PUT",
+      body: JSON.stringify({ default_workflow_preset_id }),
     }),
 
   integrationJobs: (limit = 20) =>

@@ -54,17 +54,20 @@ export default function DirectoryGroupsCard({
   const [browseOpen, setBrowseOpen] = useState(false);
   const [browseTarget, setBrowseTarget] = useState<"source" | "target" | null>(null);
   const [browse, setBrowse] = useState<{
+    root?: string;
     path: string;
     parent: string | null;
     entries: { name: string; path: string }[];
     error?: string;
   } | null>(null);
+  const [browseInput, setBrowseInput] = useState("");
 
   const openBrowse = async (path?: string, target: "source" | "target" = "source") => {
     setBrowseTarget(target);
     try {
       const result = await api.browse(path);
       setBrowse(result);
+      setBrowseInput(result.path || "");
       setBrowseOpen(true);
       if (result.error) message.warning(result.error);
     } catch (error) {
@@ -254,7 +257,11 @@ export default function DirectoryGroupsCard({
               <Input
                 className="mono"
                 value={form.source}
-                placeholder={`例如 ${mediaRoot || "/media"}/动画`}
+                placeholder={
+                  mediaRoot === "/"
+                    ? "例如 /mnt/115/downloads 或 /data/anime"
+                    : `例如 ${mediaRoot || "/media"}/动画`
+                }
                 onChange={(event) => setForm({ ...form, source: event.target.value })}
               />
               <Button
@@ -320,8 +327,28 @@ export default function DirectoryGroupsCard({
         {browse?.error ? (
           <Alert type="error" showIcon message={browse.error} />
         ) : (
-          <>
-            <Space style={{ marginBottom: 8 }}>
+          <Space direction="vertical" size={8} style={{ width: "100%" }}>
+            <Space.Compact style={{ width: "100%" }}>
+              <Input
+                size="small"
+                className="mono"
+                value={browseInput}
+                placeholder="输入本机绝对路径后按回车跳转，例如 /mnt/115"
+                onChange={(event) => setBrowseInput(event.target.value)}
+                onPressEnter={() =>
+                  void openBrowse(browseInput.trim() || undefined, browseTarget ?? "source")
+                }
+              />
+              <Button
+                size="small"
+                onClick={() =>
+                  void openBrowse(browseInput.trim() || undefined, browseTarget ?? "source")
+                }
+              >
+                跳转
+              </Button>
+            </Space.Compact>
+            <Space size={6} wrap>
               <Button
                 size="small"
                 disabled={!browse?.parent}
@@ -331,28 +358,39 @@ export default function DirectoryGroupsCard({
               >
                 上一级
               </Button>
-              <Text className="mono" style={{ fontSize: 12 }}>
-                {browse?.path}
+              <Button
+                size="small"
+                disabled={!browse || browse.path === (browse.root || mediaRoot)}
+                onClick={() =>
+                  void openBrowse(browse?.root || mediaRoot || undefined, browseTarget ?? "source")
+                }
+              >
+                根目录 ({browse?.root || mediaRoot || "/"})
+              </Button>
+              <Text className="mono" type="secondary" style={{ fontSize: 12 }}>
+                当前：{browse?.path}
               </Text>
             </Space>
-            <List
-              size="small"
-              bordered
-              dataSource={browse?.entries ?? []}
-              locale={{ emptyText: "没有子文件夹" }}
-              renderItem={(entry) => (
-                <List.Item
-                  style={{ cursor: "pointer" }}
-                  onClick={() => void openBrowse(entry.path, browseTarget ?? "source")}
-                >
-                  <Space>
-                    <FolderOpenOutlined />
-                    {entry.name}
-                  </Space>
-                </List.Item>
-              )}
-            />
-          </>
+            <div style={{ maxHeight: 380, overflowY: "auto" }}>
+              <List
+                size="small"
+                bordered
+                dataSource={browse?.entries ?? []}
+                locale={{ emptyText: "没有子文件夹" }}
+                renderItem={(entry) => (
+                  <List.Item
+                    style={{ cursor: "pointer" }}
+                    onClick={() => void openBrowse(entry.path, browseTarget ?? "source")}
+                  >
+                    <Space>
+                      <FolderOpenOutlined />
+                      {entry.name}
+                    </Space>
+                  </List.Item>
+                )}
+              />
+            </div>
+          </Space>
         )}
       </Modal>
     </>

@@ -140,6 +140,9 @@ def reset_rules_endpoint() -> dict:
     return {"rules": reset_builtin_rules()}
 
 
+_ROOT_PSEUDO_DIRS = frozenset({"proc", "sys", "dev"})
+
+
 @router.get("/browse")
 def browse(path: str | None = Query(default=None)) -> dict:
     root = get_media_root()
@@ -153,21 +156,39 @@ def browse(path: str | None = Query(default=None)) -> dict:
         }
     current = root
     if path:
-        candidate = Path(path)
+        candidate = Path(path).expanduser()
         if not candidate.is_absolute():
             candidate = root / path
         current = candidate.resolve()
         if not is_under(current, root):
-            raise HTTPException(status_code=400, detail="路径不在媒体根目录内")
+            raise HTTPException(status_code=400, detail=f"路径不在允许的根目录 {root} 内")
         if not current.exists():
-            raise HTTPException(status_code=404, detail="目录不存在")
+            # 目标目录尚未创建时，向上回退到最近存在的父目录，方便用户继续浏览
+            probe = current
+            while probe != root and not probe.exists() and probe.parent != probe:
+                probe = probe.parent
+            if probe.exists() and probe.is_dir() and is_under(probe, root):
+                current = probe
+            else:
+                raise HTTPException(status_code=404, detail="目录不存在")
+        elif not current.is_dir():
+            current = current.parent
     entries = []
+    at_fs_root = current == current.parent
     try:
-        for entry in sorted(current.iterdir(), key=lambda item: item.name.lower()):
-            if entry.name.startswith(".") or not entry.is_dir():
-                continue
-            entries.append({"name": entry.name, "path": str(entry)})
+        items = sorted(current.iterdir(), key=lambda item: item.name.lower())
     except OSError as exc:
         raise HTTPException(status_code=403, detail=f"目录无权限：{exc}") from exc
+    for entry in items:
+        if entry.name.startswith("."):
+            continue
+        if at_fs_root and entry.name in _ROOT_PSEUDO_DIRS:
+            continue
+        try:
+            if not entry.is_dir():
+                continue
+        except OSError:
+            continue
+        entries.append({"name": entry.name, "path": str(entry)})
     parent = str(current.parent) if current != root and is_under(current.parent, root) else None
     return {"root": str(root), "path": str(current), "parent": parent, "entries": entries}

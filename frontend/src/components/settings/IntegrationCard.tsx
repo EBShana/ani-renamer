@@ -7,6 +7,7 @@ import {
   Empty,
   Input,
   Popconfirm,
+  Select,
   Space,
   Table,
   Tag,
@@ -19,10 +20,15 @@ import {
   EyeOutlined,
   KeyOutlined,
   ReloadOutlined,
+  SlidersOutlined,
 } from "@ant-design/icons";
 import type { ColumnsType } from "antd/es/table";
 import { api } from "../../api";
-import type { IntegrationApiKeyStatus, IntegrationJob } from "../../types";
+import type {
+  IntegrationApiKeyStatus,
+  IntegrationConfig,
+  IntegrationJob,
+} from "../../types";
 
 const { Text } = Typography;
 
@@ -46,22 +52,47 @@ export default function IntegrationCard() {
   const [keyState, setKeyState] = useState<IntegrationApiKeyStatus | null>(null);
   const [reveal, setReveal] = useState(false);
   const [busyKey, setBusyKey] = useState(false);
+  const [integConfig, setIntegConfig] = useState<IntegrationConfig | null>(null);
+  const [savingConfig, setSavingConfig] = useState(false);
   const [jobs, setJobs] = useState<IntegrationJob[]>([]);
   const [loadingJobs, setLoadingJobs] = useState(false);
 
   const loadAll = async () => {
     setLoadingJobs(true);
     try {
-      const [keyResp, jobsResp] = await Promise.all([
+      const [keyResp, configResp, jobsResp] = await Promise.all([
         api.integrationApiKey(),
+        api.integrationConfig(),
         api.integrationJobs(20),
       ]);
       setKeyState(keyResp);
+      setIntegConfig(configResp);
       setJobs(jobsResp.jobs ?? []);
     } catch {
       // 忽略首次加载异常
     } finally {
       setLoadingJobs(false);
+    }
+  };
+
+  const handleWorkflowPresetChange = async (nextId: string) => {
+    setSavingConfig(true);
+    try {
+      const res = await api.updateIntegrationConfig(nextId);
+      setIntegConfig((prev) => ({
+        workflow_presets: prev?.workflow_presets ?? [],
+        default_workflow_preset_id: res.default_workflow_preset_id,
+        default_workflow_preset_name: res.default_workflow_preset_name,
+      }));
+      message.success(
+        res.default_workflow_preset_id
+          ? `外部任务默认工作流预设已设为「${res.default_workflow_preset_name}」`
+          : "已恢复为跟随当前全局设置",
+      );
+    } catch (error) {
+      message.error(`保存失败：${(error as Error).message}`);
+    } finally {
+      setSavingConfig(false);
     }
   };
 
@@ -116,6 +147,7 @@ export default function IntegrationCard() {
     "id_type": "tmdb",
     "work_id": 209867,
     "media_type": "tv",
+    "workflow_preset_id": "",
     "transfer_mode": "hardlink",
     "scrape": true,
     "async_mode": false,
@@ -278,6 +310,47 @@ export default function IntegrationCard() {
           </Space>
         </div>
 
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 10,
+            flexWrap: "wrap",
+            padding: "8px 12px",
+            borderRadius: 8,
+            background: "var(--ani-subtle-bg)",
+            border: "1px solid var(--ani-border)",
+          }}
+        >
+          <Space direction="vertical" size={2}>
+            <Space size={6} align="center">
+              <SlidersOutlined />
+              <Text strong>外部任务默认工作流预设</Text>
+              <Tag color={integConfig?.default_workflow_preset_id ? "blue" : "default"}>
+                {integConfig?.default_workflow_preset_id ? "独立预设" : "跟随全局"}
+              </Tag>
+            </Space>
+            <Text type="secondary" style={{ fontSize: 12 }}>
+              为外部软件传入的入库任务单独指定一套工作流预设（自动带出其关联命名预设、刮削、限速等选项），不影响网页端手动整理配置；外部请求里显式传的参数优先级更高。
+            </Text>
+          </Space>
+          <Select
+            size="small"
+            style={{ minWidth: 260 }}
+            loading={savingConfig}
+            value={integConfig?.default_workflow_preset_id ?? ""}
+            onChange={(value) => void handleWorkflowPresetChange(value)}
+            options={[
+              { value: "", label: "跟随当前全局设置（默认）" },
+              ...(integConfig?.workflow_presets ?? []).map((item) => ({
+                value: item.id,
+                label: `${item.name}（${item.transfer_mode === "hardlink" ? "硬链接" : "移动"}${item.scraper_enabled ? " · 刮削" : ""}）`,
+              })),
+            ]}
+          />
+        </div>
+
         <Collapse
           ghost
           size="small"
@@ -291,7 +364,8 @@ export default function IntegrationCard() {
                     支持参数：<code>path</code>（必填，下载文件或目录）、<code>id_type</code>（<code>tmdb</code> /{" "}
                     <code>bangumi</code>）+ <code>work_id</code>，也可同时传 <code>tmdb_id</code> 和{" "}
                     <code>bangumi_id</code>；可选 <code>media_type</code>（<code>tv</code>/<code>movie</code>）、
-                    <code>season</code>（强制指定季号）、<code>transfer_mode</code>（<code>hardlink</code>/
+                    <code>season</code>（强制指定季号）、<code>workflow_preset_id</code>（单独指定本次任务的工作流预设）、
+                    <code>naming_preset_id</code>（覆盖命名预设）、<code>transfer_mode</code>（<code>hardlink</code>/
                     <code>move</code>）、<code>scrape</code>（<code>true</code>/<code>false</code>）、
                     <code>async_mode</code>（大合集后台异步排队）、<code>webhook_url</code>（完成后自动 POST 回调通知）、
                     <code>target_dir</code>、<code>dry_run</code>。

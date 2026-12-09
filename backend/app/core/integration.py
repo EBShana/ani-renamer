@@ -22,13 +22,21 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from ..config import get_media_root, load_settings
+from ..config import (
+    get_media_root,
+    load_settings,
+    naming_settings_from_options,
+    read_integration_workflow_preset_id,
+    workflow_settings_from_options,
+)
 from ..scanner_helpers import is_under
 from ..store import (
     create_integration_job,
     finalize_operation,
     get_group,
+    get_naming_preset,
     get_operation,
+    get_workflow_preset,
     list_groups,
     list_rules,
     operation_item_counts,
@@ -452,6 +460,64 @@ def deliver_webhook(
     }
 
 
+def _resolve_ingest_presets_and_settings(
+    base_settings: dict[str, Any],
+    *,
+    workflow_preset_id: str = "",
+    naming_preset_id: str = "",
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """计算本次外部联动任务生效的设置快照与预设（仅在内存中临时叠加，绝不改动网页端全局设置）。
+
+    优先级（从高到低）：
+    单次请求显式参数 > 请求传入的 workflow_preset_id > 外部联动默认工作流预设 > 当前全局设置。
+    """
+    effective = dict(base_settings)
+    req_wf_id = str(workflow_preset_id or "").strip()
+    req_naming_id = str(naming_preset_id or "").strip()
+
+    wf_preset: dict[str, Any] | None = None
+    wf_source = "global"
+    if req_wf_id:
+        wf_preset = get_workflow_preset(req_wf_id)
+        if wf_preset is None:
+            raise IntegrationError(f"指定的工作流预设不存在：{req_wf_id}", 404)
+        wf_source = "request"
+    else:
+        default_wf_id = read_integration_workflow_preset_id()
+        if default_wf_id:
+            wf_preset = get_workflow_preset(default_wf_id)
+            if wf_preset is not None:
+                wf_source = "default"
+
+    if wf_preset is not None:
+        effective.update(workflow_settings_from_options(wf_preset.get("options") or {}))
+
+    if req_naming_id:
+        naming_preset = get_naming_preset(req_naming_id)
+        if naming_preset is None:
+            raise IntegrationError(f"指定的命名预设不存在：{req_naming_id}", 404)
+        effective.update(naming_settings_from_options(naming_preset.get("options") or {}))
+    elif wf_preset is not None and str(wf_preset.get("naming_preset_id") or "").strip():
+        linked_id = str(wf_preset["naming_preset_id"]).strip()
+        naming_preset = get_naming_preset(linked_id) or load_preset(None)
+        if naming_preset is None:
+            raise IntegrationError("没有可用的命名预设", 500)
+        effective.update(naming_settings_from_options(naming_preset.get("options") or {}))
+    else:
+        naming_preset = load_preset(None)
+        if naming_preset is None:
+            raise IntegrationError("没有可用的命名预设", 500)
+
+    preset_meta = {
+        "workflow_preset_id": str(wf_preset["id"]) if wf_preset is not None else "",
+        "workflow_preset_name": str(wf_preset.get("name") or "") if wf_preset is not None else "",
+        "workflow_source": wf_source,
+        "naming_preset_id": str(naming_preset["id"]),
+        "naming_preset_name": str(naming_preset.get("name") or ""),
+    }
+    return effective, naming_preset, preset_meta
+
+
 def run_ingest(
     *,
     path: str,
@@ -463,6 +529,7 @@ def run_ingest(
     season: int | None = None,
     group_id: str = "",
     target_dir: str = "",
+    workflow_preset_id: str = "",
     naming_preset_id: str = "",
     transfer_mode: str | None = None,
     scrape: bool | None = None,
@@ -476,7 +543,7 @@ def run_ingest(
     webhook_sender: Callable[[str, dict[str, Any]], dict[str, Any]] = deliver_webhook,
 ) -> dict[str, Any]:
     """执行一次完整的外部联动入库：定向扫描 → 绑定作品 ID → 预览 → 硬链接/移动 → 本地刮削。"""
-    settings = load_settings()
+    base_settings = load_settings()
     media_root = get_media_root()
 
     # 解析作品 ID：支持 id_type + work_id，也支持直接传 tmdb_id / bangumi_id（或双传）
@@ -501,6 +568,12 @@ def run_ingest(
     if not resolved_tmdb and not resolved_bgm:
         raise IntegrationError("请提供作品 ID（tmdb_id / bangumi_id 或 id_type + work_id）", 400)
 
+    settings, preset, preset_meta = _resolve_ingest_presets_and_settings(
+        base_settings,
+        workflow_preset_id=workflow_preset_id,
+        naming_preset_id=naming_preset_id,
+    )
+
     effective_mode = normalize_transfer_mode(
         transfer_mode if transfer_mode is not None else settings.get("execution.transfer_mode", "move")
     )
@@ -519,10 +592,6 @@ def run_ingest(
     resolved_was_dir = resolved_path.is_dir()
 
     group = resolve_group_for_path(resolved_path, media_root, group_id=group_id, target_dir=target_dir)
-
-    preset = load_preset(naming_preset_id or None)
-    if preset is None:
-        raise IntegrationError("没有可用的命名预设", 500)
 
     if existing_job_id:
         job_id = existing_job_id
@@ -747,10 +816,16 @@ def run_ingest(
             )
 
         groups_snapshot = saved_scan.get("groups") or [group]
+        wf_label = preset_meta.get("workflow_preset_name") or ""
+        op_preset_name = (
+            f"{wf_label} / {preset['name']}（外部联动）"
+            if wf_label
+            else f"{preset['name']}（外部联动）"
+        )
         operation_id, _ = create_operation(
             scan_id=scan_id,
             preset_id=preset["id"],
-            preset_name=f"{preset['name']}（外部联动）",
+            preset_name=op_preset_name,
             items=plan,
             groups=groups_snapshot,
             policy=effective_policy,
@@ -760,6 +835,7 @@ def run_ingest(
                 "job_id": job_id,
                 "external_ref": external_ref,
                 "scrape_requested": effective_scrape,
+                **preset_meta,
             },
         )
 
@@ -890,6 +966,7 @@ def run_ingest(
             "counts": counts,
             "scrape": scrape_summary,
             "targets": targets_done,
+            "preset": preset_meta,
         }
         update_integration_job(
             job_id,
@@ -912,6 +989,8 @@ def run_ingest(
                 "scan_id": scan_id,
                 "operation_id": operation_id,
                 "transfer_mode": effective_mode,
+                "workflow_preset_id": preset_meta["workflow_preset_id"],
+                "naming_preset_id": preset_meta["naming_preset_id"],
                 "counts": counts,
                 "scrape": scrape_summary,
                 "targets": targets_done,
@@ -940,7 +1019,7 @@ def run_ingest(
 
 def submit_ingest_async(**kwargs: Any) -> dict[str, Any]:
     """异步提交外部联动入库任务：先做前置校验并建单返回 job_id，再在后台线程执行并回调 webhook。"""
-    settings = load_settings()
+    base_settings = load_settings()
     media_root = get_media_root()
     norm_type = str(kwargs.get("id_type") or "tmdb").strip().lower()
     if norm_type in ("bgm", "bangumi"):
@@ -962,6 +1041,12 @@ def submit_ingest_async(**kwargs: Any) -> dict[str, Any]:
             resolved_tmdb = resolved_tmdb or numeric
     if not resolved_tmdb and not resolved_bgm:
         raise IntegrationError("请提供作品 ID（tmdb_id / bangumi_id 或 id_type + work_id）", 400)
+
+    settings, _preset, preset_meta = _resolve_ingest_presets_and_settings(
+        base_settings,
+        workflow_preset_id=str(kwargs.get("workflow_preset_id") or ""),
+        naming_preset_id=str(kwargs.get("naming_preset_id") or ""),
+    )
 
     _validate_webhook_url(str(kwargs.get("webhook_url") or ""))
     try:
@@ -1017,5 +1102,7 @@ def submit_ingest_async(**kwargs: Any) -> dict[str, Any]:
         "async_mode": True,
         "transfer_mode": effective_mode,
         "scrape": effective_scrape,
+        "workflow_preset_id": preset_meta["workflow_preset_id"],
+        "naming_preset_id": preset_meta["naming_preset_id"],
         "message": "任务已提交到后台执行，可通过 /api/integration/jobs/{job_id} 查询进度",
     }

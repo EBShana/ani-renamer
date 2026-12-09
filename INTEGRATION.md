@@ -69,16 +69,25 @@ Authorization: Bearer <你的API_KEY>
 | `season` | int | 否 | `null` | 显式指定季号（如 `1`、`2`、`3`），特别适合只下了一季或 Bangumi 按季分条目的番剧 |
 | `group_id` | string | 否 | `""` | 指定使用哪个已配置目录组的目标目录（优先于自动匹配） |
 | `target_dir` | string | 否 | `""` | 显式指定目标媒体库根目录（需在 `MEDIA_ROOT` 边界内）；不传时自动匹配覆盖该路径的目录组 |
-| `naming_preset_id` | string | 否 | `""` | 指定命名预设 ID；留空使用当前默认命名预设 |
-| `transfer_mode` | string | 否 | 读设置 | `"hardlink"`（硬链接保种）或 `"move"`（移动）；留空沿用设置页 |
-| `scrape` | bool | 否 | 读设置 | 是否在整理后立即本地刮削（NFO + 海报/背景图/季海报/剧照） |
-| `conflict_policy` | string | 否 | 读设置 | 目标已存在时的处理策略：`"skip"` / `"overwrite"` / `"suffix"` |
+| `workflow_preset_id` | string | 否 | 读默认配置 | 指定本次任务使用的**工作流预设 ID**（可通过 `GET /api/workflow-presets` 获取）；自动带出该预设里的整理方式、刮削源、写盘间隔/并发、特典与空目录策略及其关联命名预设，**仅本次任务生效，不影响网页端全局设置** |
+| `naming_preset_id` | string | 否 | 随工作流预设 | 显式覆盖本次任务的命名预设 ID；留空时使用工作流预设关联的命名预设（或默认命名预设） |
+| `transfer_mode` | string | 否 | 随工作流预设 | `"hardlink"`（硬链接保种）或 `"move"`（移动）；留空沿用工作流预设 / 全局设置 |
+| `scrape` | bool | 否 | 随工作流预设 | 是否在整理后立即本地刮削（NFO + 海报/背景图/季海报/剧照）；留空沿用工作流预设 / 全局设置 |
+| `conflict_policy` | string | 否 | 随工作流预设 | 目标已存在时的处理策略：`"skip"` / `"overwrite"` / `"suffix"`；留空沿用工作流预设 / 全局设置 |
 | `dry_run` | bool | 否 | `false` | `true` 时只计算预览落点，不移动/硬链接文件、不写 NFO、不下图片 |
 | `async_mode` | bool | 否 | `false` | **`true` 强烈推荐**：完成前置校验并建单后立刻返回 `queued`，耗时重命名/刮削在后台线程跑，避免 HTTP 超时 |
 | `webhook_url` | string | 否 | `""` | 完成后回调地址（仅支持 `http://` 或 `https://`），同步/异步模式均可配置 |
 | `external_ref` | string | 否 | `""` | 外部系统的业务单号（如你的下载任务 ID / 请求 ID），原样落库并在 Webhook 中回传，方便关联追踪 |
 
 > `*` `tmdb_id`、`bangumi_id`、`(id_type + work_id)` 至少传一组；如果两边 ID 都有，建议同时传 `tmdb_id` 和 `bangumi_id`，省去自动互查且刮削合并最准。
+>
+> **工作流预设与参数优先级（从高到低）**：
+> 1. 单次请求里显式传的参数（`transfer_mode` / `scrape` / `conflict_policy` / `naming_preset_id`）
+> 2. 请求里传的 `workflow_preset_id`
+> 3. 网页端「设置 → 外部联动」里设置的「外部任务默认工作流预设」（`GET/PUT /api/integration/config`）
+> 4. 网页端当前全局设置
+>
+> 以上叠加只在本次外部任务内存中生效，**不会改动**网页端手动整理使用的全局设置。
 
 #### 请求示例（推荐：异步模式 + 硬链接 + 刮削 + Webhook）
 
@@ -276,7 +285,9 @@ Authorization: Bearer <你的API_KEY>
 |---|---|---|
 | `/api/health` | `GET` | 健康检查（免鉴权），用于 Docker 探针或启动检测 |
 | `/api/groups` | `GET` | 读取已配置的目录组列表，方便外部软件选择 `group_id` |
+| `/api/workflow-presets` | `GET` | 读取可用的工作流预设 ID 与选项，方便外部软件按场景传 `workflow_preset_id` |
 | `/api/naming-presets` | `GET` | 读取可用的命名预设 ID |
+| `/api/integration/config` | `GET` / `PUT` | 读取或设置「外部任务默认工作流预设（`default_workflow_preset_id`）」 |
 | `/api/history/{operation_id}/progress` | `GET` | 查询文件整理实时进度 + `summary.scrape_progress` 刮削实时进度 |
 | `/api/history/{operation_id}/scrape` | `POST` | 对已完成的入库记录重新/补做一次本地刮削 |
 | `/api/history/{operation_id}/undo` | `POST` | **一键撤销**：硬链接模式删除新建硬链接（保留源文件），移动模式逆序移回原处，并自动清理本次生成的 NFO 与图片 |

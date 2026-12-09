@@ -1108,11 +1108,43 @@ def write_api_key(api_key: str | None) -> None:
         _write_config_atomic(raw)
 
 
+def read_integration_workflow_preset_id() -> str:
+    """外部联动默认工作流预设 ID；存在 settings.json 的 integration.default_workflow_preset_id，
+    为空表示跟随当前全局设置，不随普通预设切换而改动。"""
+    raw = _read_raw_config()
+    integ = raw.get("integration") if isinstance(raw.get("integration"), dict) else {}
+    return str(integ.get("default_workflow_preset_id") or "").strip()
+
+
+def write_integration_workflow_preset_id(preset_id: str | None) -> str:
+    """写入或清除外部联动默认工作流预设 ID（空字符串表示跟随当前全局设置）。"""
+    with _lock:
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        raw = _read_raw_config()
+        integ = dict(raw.get("integration")) if isinstance(raw.get("integration"), dict) else {}
+        cleaned = str(preset_id or "").strip()
+        if cleaned:
+            integ["default_workflow_preset_id"] = cleaned
+            raw["integration"] = integ
+        else:
+            integ.pop("default_workflow_preset_id", None)
+            if integ:
+                raw["integration"] = integ
+            else:
+                raw.pop("integration", None)
+        raw.setdefault("version", CONFIG_VERSION)
+        _write_config_atomic(raw)
+        return cleaned
+
+
 def get_media_root() -> Path:
-    raw = os.environ.get("MEDIA_ROOT")
-    if not raw:
+    raw = str(os.environ.get("MEDIA_ROOT") or "").strip()
+    if raw:
+        return Path(raw).expanduser().resolve()
+    # Docker 容器内默认使用 /media；宿主机本地运行时默认放开到根目录，可自由选择本机任意目录
+    if Path("/.dockerenv").exists():
         return Path("/media")
-    return Path(raw).expanduser().resolve()
+    return Path(Path.home().anchor or "/").resolve()
 
 
 def config_schema() -> dict[str, Any]:

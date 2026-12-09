@@ -8,12 +8,14 @@ from ..config import (
     SETTING_SPECS,
     load_settings,
     naming_settings_from_options,
+    read_integration_workflow_preset_id,
     save_settings,
     workflow_settings_from_options,
+    write_integration_workflow_preset_id,
 )
 from ..core.preview import KINDS, build_preview, load_preset
 from ..core.scan_store import build_samples, get_scan
-from ..core.template import validate_template
+from ..core.template import build_filename, validate_template
 from ..store import (
     create_naming_preset,
     create_workflow_preset,
@@ -198,6 +200,8 @@ def modify_workflow_preset(preset_id: str, payload: WorkflowPresetPayload) -> di
 def remove_workflow_preset(preset_id: str) -> dict:
     if not delete_workflow_preset(preset_id):
         raise HTTPException(status_code=404, detail="工作流预设不存在")
+    if read_integration_workflow_preset_id() == preset_id:
+        write_integration_workflow_preset_id("")
     return {"ok": True}
 
 
@@ -303,13 +307,105 @@ def legacy_apply_preset_settings(preset_id: str) -> dict:
 class ValidateRequest(BaseModel):
     pattern: str
     output_mode: str = "filename"
+    kind: str = "episode"
+
+
+_VALIDATE_SAMPLE_FIELDS: dict[str, dict] = {
+    "episode": {
+        "series": "葬送的芙莉莲",
+        "original_title": "葬送のフリーレン",
+        "year": 2023,
+        "season": 1,
+        "episode": 1,
+        "ep_title": "冒险的终点",
+        "air_date": "2023-09-29",
+        "group": "VCB-Studio",
+        "resolution": "1080p",
+        "source": "BDRip",
+        "video_codec": "HEVC",
+        "audio_codec": "FLAC",
+        "bit_depth": "10bit",
+        "edition": "Ma10p",
+        "version": "",
+        "language": "CHS",
+        "ext": "mkv",
+        "original_stem": "[VCB-Studio] Sousou no Frieren [01][Ma10p_1080p][x265_flac]",
+    },
+    "special": {
+        "series": "葬送的芙莉莲",
+        "original_title": "葬送のフリーレン",
+        "year": 2023,
+        "season": 0,
+        "episode": 1,
+        "source_season": "S01",
+        "special_type": "NCOP",
+        "special_no": 1,
+        "ep_title": "勇者",
+        "air_date": "2023-09-29",
+        "group": "VCB-Studio",
+        "resolution": "1080p",
+        "source": "BDRip",
+        "video_codec": "HEVC",
+        "audio_codec": "FLAC",
+        "bit_depth": "10bit",
+        "edition": "Ma10p",
+        "version": "",
+        "language": "CHS",
+        "ext": "mkv",
+        "original_stem": "[VCB-Studio] Sousou no Frieren [NCOP01][Ma10p_1080p]",
+    },
+    "movie": {
+        "series": "铃芽之旅",
+        "original_title": "すずめの戸締まり",
+        "year": 2022,
+        "season": "",
+        "episode": "",
+        "ep_title": "",
+        "air_date": "2022-11-11",
+        "group": "VCB-Studio",
+        "resolution": "1080p",
+        "source": "BDRip",
+        "video_codec": "HEVC",
+        "audio_codec": "FLAC",
+        "bit_depth": "10bit",
+        "edition": "Ma10p",
+        "version": "",
+        "language": "CHS",
+        "ext": "mkv",
+        "original_stem": "[VCB-Studio] Suzume no Tojimari [Ma10p_1080p][x265_flac]",
+    },
+}
+
+
+def _render_validate_preview(pattern: str, kind: str, settings: dict) -> tuple[str, str]:
+    norm_kind = kind if kind in _VALIDATE_SAMPLE_FIELDS else "episode"
+    sample_fields = _VALIDATE_SAMPLE_FIELDS[norm_kind]
+    sample_row = {"kind": norm_kind, "fields": sample_fields}
+    rendered, errors, _warnings = build_filename(
+        sample_row, {"pattern": pattern, "output_mode": "filename"}, settings
+    )
+    if errors or not rendered:
+        return "", ""
+    if bool(settings.get("naming.preserve_structure", False)):
+        return rendered, f"<原相对目录>/{rendered}"
+    folder = f"{sample_fields['series']} ({sample_fields['year']})"
+    specials_dir = str(settings.get("naming.specials_dir") or "Season 00").strip() or "Season 00"
+    if norm_kind == "special":
+        return rendered, f"{folder}/{specials_dir}/{rendered}"
+    if norm_kind == "movie":
+        if str(settings.get("naming.movie_layout") or "folder") == "special":
+            return rendered, f"{folder}/{specials_dir}/{rendered}"
+        return rendered, f"{folder}/{rendered}"
+    return rendered, f"{folder}/Season 01/{rendered}"
 
 
 @router.post("/templates/validate")
 def validate(payload: ValidateRequest) -> dict:
     settings = load_settings()
     result = validate_template(payload.pattern, payload.output_mode, settings)
-    result["rendered"] = ""
+    rendered, rendered_path = _render_validate_preview(payload.pattern, payload.kind, settings)
+    result["rendered"] = rendered
+    result["rendered_path"] = rendered_path
     return result
 
 

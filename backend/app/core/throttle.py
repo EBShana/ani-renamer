@@ -9,9 +9,13 @@
 
 from __future__ import annotations
 
+import os
 import random
 import time
+from pathlib import Path
 from typing import Any
+
+from ..scanner_helpers import is_under
 
 _RATE_LIMIT_HINTS = (
     "429",
@@ -32,6 +36,79 @@ def _clamp_int(value: Any, default: int, low: int, high: int) -> int:
     except (TypeError, ValueError):
         return default
     return max(low, min(high, num))
+
+
+def parse_network_drive_paths(settings: dict[str, Any] | None) -> list[Path]:
+    """解析网盘限速目录列表（支持换行分隔，自动规范化路径并去重）。"""
+    raw = str((settings or {}).get("execution.network_drive_paths") or "")
+    if not raw.strip():
+        return []
+    result: list[Path] = []
+    seen: set[str] = set()
+    for line in raw.replace("\r", "\n").split("\n"):
+        text = line.strip()
+        if not text:
+            continue
+        try:
+            p = Path(text).expanduser().resolve()
+        except OSError:
+            p = Path(os.path.normpath(text))
+        key = str(p)
+        if key not in seen:
+            seen.add(key)
+            result.append(p)
+    return result
+
+
+def _path_matches_any(candidate: Path | str | None, targets: list[Path]) -> bool:
+    if candidate is None:
+        return False
+    text = str(candidate).strip()
+    if not text:
+        return False
+    raw_path = Path(text).expanduser()
+    try:
+        resolved = raw_path.resolve()
+    except OSError:
+        resolved = Path(os.path.normpath(str(raw_path)))
+    for base in targets:
+        if is_under(resolved, base) or is_under(raw_path, base):
+            return True
+    return False
+
+
+def should_throttle_paths(
+    settings: dict[str, Any] | None,
+    *paths: Path | str | None,
+) -> bool:
+    """判断本次涉及的路径是否应触发限速（两处任一触发即生效，只有两边都未触发才关闭限速）：
+
+    1. 工作流预设「强制开启网盘模式」（execution.workflow_force_network_drive=True）：
+       无论设置页网盘开关是否开启、也无论路径是否在网盘地址列表中，一律触发限速；
+    2. 设置页「网盘模式」（execution.network_drive_mode=True，作为基础）：
+       - 已填写「网盘限速地址」时，仅涉及这些目录或其子目录时触发；
+       - 未填写「网盘限速地址」时，对全部路径触发；
+    3. 两边均未触发时返回 False（关闭限速，保持全速）。
+    """
+    values = settings or {}
+    if bool(values.get("execution.workflow_force_network_drive")):
+        return True
+    if not bool(values.get("execution.network_drive_mode")):
+        return False
+    net_paths = parse_network_drive_paths(values)
+    if net_paths:
+        if not paths:
+            return False
+        return any(_path_matches_any(p, net_paths) for p in paths)
+    return True
+
+
+def is_low_io_for_paths(
+    settings: dict[str, Any] | None,
+    *paths: Path | str | None,
+) -> bool:
+    """判断本次操作是否应启用网盘低 IO 缓存优化（与限速触发条件一致：两处任一触发即开启）。"""
+    return should_throttle_paths(settings, *paths)
 
 
 def item_delay_ms(settings: dict[str, Any] | None) -> int:

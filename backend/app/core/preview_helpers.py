@@ -12,7 +12,12 @@ from .lexicon import (
     SEASON_FOLDER_NAME_RE,
     SPECIAL_SEASON_FOLDER_NAMES,
 )
-from .template import sanitize_component
+from .template import render_pattern, sanitize_component
+
+DEFAULT_SHOW_FOLDER_TEMPLATE = "{series} ({year})"
+DEFAULT_SEASON_FOLDER_TEMPLATE = "Season {season:02}"
+_CN_SEASON_FOLDER_RE = re.compile(r"^第\s*\d{1,3}\s*[季期]$")
+_TPL_TOKEN_RE = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)(?::[^{}]*)?\}")
 
 KINDS = ("episode", "special", "movie")
 SKIP_MESSAGE = "该类别暂不参与重命名（后续版本可扩展）"
@@ -60,19 +65,70 @@ def _rel_parts(rel_path: str) -> list[str]:
     return [part for part in PurePosixPath(rel_path.replace("\\", "/")).parts if part not in ("", ".")]
 
 
-def _is_organizer_segment(name: str, specials_name: str) -> bool:
-    lowered = name.strip().lower()
-    return (
+def _custom_season_folder_matches(name: str, pattern: str) -> bool:
+    """判断目录名是否符合用户自定义的季文件夹模板（如 第{season:02}季 / S{season:02}）。"""
+    tpl = str(pattern or "").strip()
+    if not tpl or tpl == DEFAULT_SEASON_FOLDER_TEMPLATE:
+        return False
+    parts: list[str] = []
+    pos = 0
+    has_season = False
+    for m in _TPL_TOKEN_RE.finditer(tpl):
+        if m.start() > pos:
+            parts.append(re.escape(tpl[pos : m.start()]))
+        key = m.group(1)
+        if key == "season":
+            has_season = True
+            parts.append(r"\d{1,3}")
+        else:
+            parts.append(r".+?")
+        pos = m.end()
+    if pos < len(tpl):
+        parts.append(re.escape(tpl[pos:]))
+    if not has_season:
+        return False
+    regex = "^" + "".join(parts) + "$"
+    try:
+        return bool(re.fullmatch(regex, name.strip(), re.IGNORECASE))
+    except re.error:
+        return False
+
+
+def is_season_folder_name(
+    name: str,
+    specials_name: str = "Season 00",
+    settings: dict | None = None,
+) -> bool:
+    """判断一个目录名是否为季目录或特典季目录（兼容默认与自定义季文件夹格式）。"""
+    cleaned = name.strip()
+    lowered = cleaned.lower()
+    if not lowered:
+        return False
+    if (
         lowered in SPECIAL_SEASON_FOLDER_NAMES
         or bool(SEASON_FOLDER_NAME_RE.fullmatch(lowered))
-        or lowered == specials_name.strip().lower()
-    )
+        or bool(_CN_SEASON_FOLDER_RE.fullmatch(cleaned))
+        or lowered == str(specials_name or "").strip().lower()
+    ):
+        return True
+    if settings:
+        cfg_specials = str(settings.get("naming.specials_dir") or "").strip().lower()
+        if cfg_specials and lowered == cfg_specials:
+            return True
+        custom_tpl = str(settings.get("naming.season_folder_template") or "").strip()
+        if _custom_season_folder_matches(cleaned, custom_tpl):
+            return True
+    return False
 
 
-def _show_root(target: Path, specials_name: str) -> Path:
-    """从目标文件路径向上找作品根目录（跳过 Season xx / Specials 层级）。"""
+def _is_organizer_segment(name: str, specials_name: str, settings: dict | None = None) -> bool:
+    return is_season_folder_name(name, specials_name, settings)
+
+
+def _show_root(target: Path, specials_name: str, settings: dict | None = None) -> Path:
+    """从目标文件路径向上找作品根目录（跳过 Season xx / Specials / 自定义季目录层级）。"""
     folder = target.parent
-    while folder.parent != folder and _is_organizer_segment(folder.name, specials_name):
+    while folder.parent != folder and _is_organizer_segment(folder.name, specials_name, settings):
         folder = folder.parent
     return folder
 
@@ -151,13 +207,30 @@ def _safe_component(text: object, settings: dict) -> str:
 
 
 def _show_folder(fields: dict, settings: dict) -> str:
-    """作品文件夹名：作品名 (年份)。"""
+    """作品根目录文件夹名：默认 {series} ({year})，支持自定义 naming.show_folder_template。"""
+    pattern = str(settings.get("naming.show_folder_template") or "").strip() or DEFAULT_SHOW_FOLDER_TEMPLATE
+    rendered, errors = render_pattern(pattern, fields, settings)
+    if not errors and rendered:
+        cleaned = _safe_component(rendered, settings)
+        if cleaned:
+            return cleaned
     series = _safe_component(fields.get("series") or "", settings)
     year_text = str(fields.get("year") or "").strip()
     year = _safe_component(year_text, settings) if year_text else ""
     if series and year:
         return f"{series} ({year})"
     return series or year
+
+
+def _season_folder(fields: dict, season: int, settings: dict) -> str:
+    """正片季文件夹名：默认 Season {season:02}，支持自定义 naming.season_folder_template。"""
+    pattern = str(settings.get("naming.season_folder_template") or "").strip() or DEFAULT_SEASON_FOLDER_TEMPLATE
+    rendered, errors = render_pattern(pattern, {**fields, "season": season}, settings)
+    if not errors and rendered:
+        cleaned = _safe_component(rendered, settings)
+        if cleaned:
+            return cleaned
+    return f"Season {season:02d}"
 
 
 def _special_remainder(rel_path: str, title: str) -> str:

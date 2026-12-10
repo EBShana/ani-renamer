@@ -7,6 +7,7 @@ import {
   LinkOutlined,
   LoadingOutlined,
   SettingOutlined,
+  SlidersOutlined,
   ThunderboltOutlined,
 } from "@ant-design/icons";
 import { api } from "./api";
@@ -32,6 +33,7 @@ const NAV_ITEMS = [
   { key: "scan", stage: "scan", icon: <FolderOpenOutlined />, label: "1. 扫描" },
   { key: "match", stage: "match", icon: <LinkOutlined />, label: "2. 匹配作品" },
   { key: "templates", stage: "preview", icon: <EditOutlined />, label: "3. 模板与预览" },
+  { key: "workflow", stage: null, icon: <SlidersOutlined />, label: "工作流预设" },
   { key: "settings", stage: null, icon: <SettingOutlined />, label: "设置" },
 ] as const;
 
@@ -814,7 +816,27 @@ export default function App() {
               onFocusOperationHandled={() => setFocusOperationId(null)}
             />
           )}
-          {page === "settings" && <SettingsPage />}
+          {page === "workflow" && (
+            <SettingsPage
+              key="workflow"
+              section="workflow"
+              workflowPresets={workflowPresets}
+              workflowPresetId={workflowPresetId}
+              onWorkflowPresetChange={changeWorkflowPreset}
+              reloadWorkflowPresets={loadWorkflowPresets}
+              namingPresets={namingPresets}
+              settingsVersion={settingsVersion}
+              onSettingsChanged={bumpSettings}
+            />
+          )}
+          {page === "settings" && (
+            <SettingsPage
+              key="settings"
+              section="settings"
+              settingsVersion={settingsVersion}
+              onSettingsChanged={bumpSettings}
+            />
+          )}
         </Suspense>
       </Content>
     </Layout>

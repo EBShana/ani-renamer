@@ -22,6 +22,7 @@ from ..core.executor import (
 )
 from ..core.operations import (
     build_plan,
+    collect_extracted_by_folder,
     configured_batch_size,
     create_operation,
     manager,
@@ -32,7 +33,11 @@ from ..core.preflight import check_execution
 from ..core.rescan import light_recheck
 from ..core.scan_store import get_scan, save_scan
 from ..core.scraper import cleanup_scraped_files, scrape_operation
-from ..core.throttle import item_delay_ms as configured_item_delay_ms
+from ..core.throttle import (
+    is_low_io_for_paths,
+    item_delay_ms as configured_item_delay_ms,
+    should_throttle_paths,
+)
 from ..store import (
     active_operation,
     claim_run,
@@ -85,6 +90,8 @@ class ExecuteRequest(BaseModel):
     preset_id: str | None = None
     naming_preset_id: str | None = None
     templates: dict[str, TemplateSpec] | None = None
+    show_folder_template: str | None = None
+    season_folder_template: str | None = None
     file_ids: list[str] | None = None
     folder_ids: list[str] | None = None
     subtitle_mode: str | None = None
@@ -161,8 +168,12 @@ def _claim_operation_run(operation_id: str, stage: str = "execute") -> None:
 
 @router.post("/execute")
 def execute(payload: ExecuteRequest) -> dict:
-    # 设置页是唯一权威：预设只提供命名模板，目录组来自扫描快照
-    settings = load_settings()
+    # 设置页是唯一权威：预设只提供命名模板，目录组来自扫描快照；编辑中的目录格式草稿与预览保持一致
+    settings = dict(load_settings())
+    if payload.show_folder_template is not None:
+        settings["naming.show_folder_template"] = payload.show_folder_template
+    if payload.season_folder_template is not None:
+        settings["naming.season_folder_template"] = payload.season_folder_template
     preset = load_preset(payload.naming_preset_id or payload.preset_id)
     if preset is None:
         raise HTTPException(status_code=500, detail="没有可用命名预设")
@@ -277,7 +288,12 @@ def execute(payload: ExecuteRequest) -> dict:
             "risks": risks,
         }
 
-    extra_summary = {"scrape_requested": payload.scrape} if payload.scrape is not None else None
+    extra_summary: dict = {}
+    if payload.scrape is not None:
+        extra_summary["scrape_requested"] = payload.scrape
+    extracted_by_folder = collect_extracted_by_folder(preview_data["rows"])
+    if extracted_by_folder:
+        extra_summary["extracted_by_folder"] = extracted_by_folder
     operation_id, batch_count = create_operation(
         scan_id=payload.scan_id,
         preset_id=preset["id"],
@@ -286,7 +302,7 @@ def execute(payload: ExecuteRequest) -> dict:
         groups=groups,
         policy=policy,
         transfer_mode=transfer_mode,
-        extra_summary=extra_summary,
+        extra_summary=extra_summary or None,
     )
     run_id = ""
     if payload.scan_id:
@@ -539,7 +555,13 @@ def _resolve_file(operation_id: str, item: dict, action: str, stats: dict[str, i
     stats["file_suffix"] += 1
 
 
-def _resolve_folder(operation_id: str, item: dict, action: str, stats: dict[str, int]) -> None:
+def _resolve_folder(
+    operation_id: str,
+    item: dict,
+    action: str,
+    stats: dict[str, int],
+    extracted: set[str] | None = None,
+) -> None:
     source = Path(str(item.get("original_path") or ""))
     target = Path(str(item.get("target_path") or ""))
     if not source.is_dir():
@@ -582,7 +604,11 @@ def _resolve_folder(operation_id: str, item: dict, action: str, stats: dict[str,
     if existing_target is not None and not existing_target.is_dir():
         update_operation_item(operation_id, item["seq"], "failed", str(target), "目标是文件，无法合并")
         return
-    files = _visible_files(source)
+    files = [
+        file_path
+        for file_path in _visible_files(source)
+        if not extracted or str(file_path) not in extracted
+    ]
     children: list[dict] = []
     moved = 0
     kept = 0
@@ -680,6 +706,8 @@ def resolve(operation_id: str, payload: ResolveRequest) -> dict:
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    extracted_map = (operation.get("summary") or {}).get("extracted_by_folder")
+    extracted_map = extracted_map if isinstance(extracted_map, dict) else {}
     for choice in payload.choices:
         item = current.get(int(choice.seq))
         if item is None:
@@ -696,7 +724,14 @@ def resolve(operation_id: str, payload: ResolveRequest) -> dict:
         )
         update_operation_item_decision(operation_id, int(choice.seq), "human")
         if item.get("category") == "folder":
-            _resolve_folder(operation_id, item, choice.action, stats)
+            folder_key = str(Path(str(item.get("original_path") or "")))
+            raw_extracted = extracted_map.get(folder_key)
+            folder_extracted = (
+                {str(Path(p)) for p in raw_extracted if p}
+                if isinstance(raw_extracted, list) and raw_extracted
+                else None
+            )
+            _resolve_folder(operation_id, item, choice.action, stats, extracted=folder_extracted)
         else:
             _resolve_file(operation_id, item, choice.action, stats)
 
@@ -836,14 +871,18 @@ def undo(operation_id: str, payload: UndoRequest | None = None) -> dict:
         groups,
         get_media_root(),
     )
+    undo_group_paths = [
+        p for g in groups for p in (g.get("source"), g.get("target")) if p
+    ]
     results = undo_items(
         operation["items"],
         groups,
         get_media_root(),
         keep_empty_dirs,
-        low_io=bool(settings.get("execution.network_drive_mode")),
+        low_io=is_low_io_for_paths(settings, *undo_group_paths),
         transfer_mode=transfer_mode,
         item_delay_ms=configured_item_delay_ms(settings),
+        throttle_checker=lambda tgt, orig: should_throttle_paths(settings, tgt, orig),
     )
     counts = _counts(results)
 

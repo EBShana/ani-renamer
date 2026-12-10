@@ -508,6 +508,8 @@ export const api = {
     scan_id?: string;
     naming_preset_id?: string;
     templates?: Partial<Record<Kind, TemplateSpec>>;
+    show_folder_template?: string;
+    season_folder_template?: string;
     file_ids?: string[];
     folder_ids?: string[];
     subtitle_mode?: "follow" | "keep";
@@ -518,6 +520,8 @@ export const api = {
     scan_id?: string;
     naming_preset_id?: string;
     templates?: Partial<Record<Kind, TemplateSpec>>;
+    show_folder_template?: string;
+    season_folder_template?: string;
     file_ids?: string[];
     folder_ids?: string[];
     subtitle_mode?: "follow" | "keep";
@@ -649,7 +653,12 @@ export const api = {
       body: JSON.stringify({ choices, confirm_overwrite: confirmOverwrite }),
     }),
 
-  validate: (pattern: string, output_mode: string, kind = "episode") =>
+  validate: (
+    pattern: string,
+    output_mode: string,
+    kind = "episode",
+    folderOverrides?: { show_folder_template?: string; season_folder_template?: string },
+  ) =>
     request<{
       errors: string[];
       warnings: string[];
@@ -657,7 +666,12 @@ export const api = {
       rendered_path?: string;
     }>("/templates/validate", {
       method: "POST",
-      body: JSON.stringify({ pattern, output_mode, kind }),
+      body: JSON.stringify({
+        pattern,
+        output_mode,
+        kind,
+        ...(folderOverrides ?? {}),
+      }),
     }),
 
   fields: () => request<FieldPayload>("/fields"),

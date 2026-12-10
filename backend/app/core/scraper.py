@@ -18,11 +18,12 @@ from typing import Any, Callable
 
 from .executor import is_within
 from .lexicon import SPECIAL_SEASON_FOLDER_NAMES
-from .preview_helpers import _season_override_for
+from .preview_helpers import _season_override_for, is_season_folder_name
 from .throttle import (
     item_delay_ms as configured_item_delay_ms,
     scraper_write_concurrency as configured_write_concurrency,
     scraper_write_delay_ms as configured_write_delay_ms,
+    should_throttle_paths,
     sleep_jitter_ms,
 )
 from .metadata import (
@@ -499,16 +500,23 @@ def render_episode_nfo(
     return _serialize_xml(root)
 
 
-def infer_show_root(video_path: Path, group_target: Path, media_type: str) -> Path:
-    """从落盘后的视频路径反推出作品根目录（跳过 Season xx / Specials 等季目录）。"""
+def infer_show_root(
+    video_path: Path,
+    group_target: Path,
+    media_type: str,
+    settings: dict[str, Any] | None = None,
+) -> Path:
+    """从落盘后的视频路径反推出作品根目录（跳过 Season xx / Specials / 自定义季目录）。"""
     parent = video_path.parent
     if media_type == "movie":
         return parent
+    specials_dir = str((settings or {}).get("naming.specials_dir") or "Season 00")
     if (
         parent != group_target
         and (
             parent.name.lower() in SPECIAL_SEASON_FOLDER_NAMES
             or bool(_SEASON_DIR_RE.match(parent.name.strip()))
+            or is_season_folder_name(parent.name, specials_dir, settings)
         )
         and is_within(parent.parent, group_target)
         and parent.parent != group_target
@@ -587,11 +595,14 @@ def scrape_work(
     dl_season_poster = bool(settings.get("scraper.download_season_poster", True))
     dl_ep_thumb = bool(settings.get("scraper.download_episode_thumb", True))
     overwrite = bool(settings.get("scraper.overwrite_existing", False))
+    throttled = should_throttle_paths(settings, show_root)
     explicit_write_delay = configured_write_delay_ms(settings)
     per_write_delay = (
-        explicit_write_delay if explicit_write_delay > 0 else configured_item_delay_ms(settings)
+        (explicit_write_delay if explicit_write_delay > 0 else configured_item_delay_ms(settings))
+        if throttled
+        else 0
     )
-    write_concurrency = configured_write_concurrency(settings)
+    write_concurrency = configured_write_concurrency(settings) if throttled else 8
     media_type = str(meta.get("media_type") or "tv")
 
     stats = {
@@ -884,7 +895,7 @@ def scrape_operation(
         )
         gid = str(item.get("group_id") or "")
         boundary = group_targets.get(gid, media_root)
-        show_root = infer_show_root(target_path, boundary, media_type)
+        show_root = infer_show_root(target_path, boundary, media_type, settings)
         key = (str(show_root), media_type, tmdb_id or 0, bgm_id or 0)
         bucket = buckets.setdefault(
             key,

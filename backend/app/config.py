@@ -196,6 +196,22 @@ SETTING_SPECS: list[SettingSpec] = [
         "超出后截断，保证跨平台可写",
     ),
     SettingSpec(
+        "naming.show_folder_template",
+        "作品根目录文件夹格式",
+        "string",
+        "{series} ({year})",
+        "naming",
+        "作品主文件夹的命名格式，默认 {series} ({year})；支持 {series}、{original_title}、{year}、{tmdb_id} 等变量，空值自动折叠。",
+    ),
+    SettingSpec(
+        "naming.season_folder_template",
+        "季文件夹格式",
+        "string",
+        "Season {season:02}",
+        "naming",
+        "正片所在季文件夹的命名格式，默认 Season {season:02}（如 Season 01）；支持 {season}、{season:02}、{series}、{year} 等变量（特典季由下方「特典季目录名」控制）。",
+    ),
+    SettingSpec(
         "naming.specials_dir",
         "特典季目录名",
         "string",
@@ -483,15 +499,33 @@ SETTING_SPECS: list[SettingSpec] = [
         max_value=60,
     ),
     SettingSpec(
+        "execution.workflow_force_network_drive",
+        "强制开启网盘模式（随工作流预设）",
+        "bool",
+        False,
+        "execution",
+        "开启后，使用该工作流预设的任务无论「设置 → 网盘模式」是否开启、也不受网盘地址列表限制，都会强制触发网盘限速与低 IO 优化；"
+        "「设置 → 网盘模式」作为基础开关，只有两边都未触发时才会关闭限速。",
+    ),
+    SettingSpec(
         "execution.network_drive_mode",
         "网盘模式",
         "bool",
         False,
         "execution",
-        "媒体放在网盘（WebDAV / 云盘挂载）时打开，降低单位时间的读盘请求，避免触发风控。"
-        "打开时会把「每批处理数量 / 批间隔 / 重试次数 / 重试间隔」改写为推荐值，之后仍可单独微调；"
-        "扫描会复用目录列表、不再为标记文件额外探测，执行会去重重复的 mkdir 与空目录检查。"
-        "关闭后恢复常规行为。结果、命名与撤销能力在两种模式下完全一致。",
+        "媒体放在网盘（115 / CloudDrive2 / OpenList / WebDAV 挂载）时打开，降低单位时间读写频率，避免触发风控。"
+        "打开时会把下方限速参数填入推荐值，之后仍可单独微调；"
+        "配合下方「网盘限速地址」使用时，只有涉及这些地址的扫描、移动、重命名、刮削和撤销才会触发限速，本机其他目录保持全速。",
+    ),
+    SettingSpec(
+        "execution.network_drive_paths",
+        "网盘限速地址（每行一个路径）",
+        "string",
+        "",
+        "execution",
+        "指定网盘挂载目录（例如 /mnt/115 或 /media/cd2）。"
+        "填写后，只有涉及这些目录（及其子目录）的扫描、移动、重命名、刮削和撤销才会触发网盘模式与限速；"
+        "留空时，开启网盘模式会对全部目录生效。",
     ),
     SettingSpec(
         "execution.auto_execute_enabled",
@@ -819,6 +853,8 @@ NAMING_PRESET_OPTION_KEYS: dict[str, str] = {
     "auto_episode_padding": "naming.auto_episode_padding",
     "max_filename_bytes": "naming.max_filename_bytes",
     "forbidden_chars": "naming.forbidden_chars",
+    "show_folder_template": "naming.show_folder_template",
+    "season_folder_template": "naming.season_folder_template",
     "specials_dir": "naming.specials_dir",
     "preserve_structure": "naming.preserve_structure",
     "movie_layout": "naming.movie_layout",
@@ -848,6 +884,7 @@ WORKFLOW_PRESET_OPTION_KEYS: dict[str, str] = {
     "max_files": "parse.max_files",
     "conflict_policy": "execution.conflict_policy",
     "transfer_mode": "execution.transfer_mode",
+    "workflow_force_network_drive": "execution.workflow_force_network_drive",
     "keep_empty_dirs": "execution.keep_empty_dirs",
     "asset_policy": "execution.asset_policy",
     "batch_size": "execution.batch_size",
@@ -892,6 +929,7 @@ PRESET_EXCLUDED_KEYS: tuple[str, ...] = (
     "providers.bangumi_token",
     "providers.ai_api_key",
     "execution.network_drive_mode",
+    "execution.network_drive_paths",
     "execution.auto_execute_enabled",
     "providers.tmdb_lang",
     "metadata.name_language_order",
@@ -1040,6 +1078,7 @@ def save_settings(values: dict[str, Any]) -> dict[str, Any]:
     with _lock:
         current = load_settings()
         was_network_mode = bool(current.get("execution.network_drive_mode"))
+        was_force_network = bool(current.get("execution.workflow_force_network_drive"))
         by_key = {spec.key: spec for spec in SETTING_SPECS}
         for key, value in values.items():
             spec = by_key.get(key)
@@ -1048,6 +1087,14 @@ def save_settings(values: dict[str, Any]) -> dict[str, Any]:
         # 只在“刚刚打开”的那一次写入推荐值；已经在网盘模式下保存设置时，
         # 用户自己调过的批大小 / 间隔不会被覆盖。
         if current.get("execution.network_drive_mode") and not was_network_mode:
+            current.update(NETWORK_DRIVE_DEFAULTS)
+        elif (
+            current.get("execution.workflow_force_network_drive")
+            and not was_force_network
+            and int(current.get("execution.item_delay_ms") or 0) == 0
+            and int(current.get("execution.scan_dir_delay_ms") or 0) == 0
+            and int(current.get("scraper.write_delay_ms") or 0) == 0
+        ):
             current.update(NETWORK_DRIVE_DEFAULTS)
         raw = _read_raw_config()
         payload = {**raw, "version": CONFIG_VERSION, "values": current}

@@ -35,8 +35,11 @@ const GROUP_HINTS: Record<string, string> = {
 const NAMING_SETTING_KEYS = new Set([
   "naming.subtitle_mode",
   "naming.auto_append_ext",
+  "naming.auto_episode_padding",
   "naming.max_filename_bytes",
   "naming.forbidden_chars",
+  "naming.show_folder_template",
+  "naming.season_folder_template",
   "naming.specials_dir",
   "naming.preserve_structure",
   "naming.movie_layout",

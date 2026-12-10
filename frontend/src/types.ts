@@ -141,6 +141,8 @@ export interface NamingPresetOptions {
   auto_episode_padding?: boolean;
   max_filename_bytes: number;
   forbidden_chars: string;
+  show_folder_template?: string;
+  season_folder_template?: string;
   specials_dir: string;
   preserve_structure: boolean;
   movie_layout: "folder" | "special";
@@ -171,6 +173,7 @@ export interface WorkflowPresetOptions {
   max_files: number;
   conflict_policy: "skip" | "overwrite" | "suffix";
   transfer_mode: "move" | "hardlink";
+  workflow_force_network_drive?: boolean;
   keep_empty_dirs: boolean;
   asset_policy: "move" | "keep";
   batch_size: number;

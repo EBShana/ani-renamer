@@ -12,7 +12,12 @@ from .lexicon import OVA_DIR_NAMES, is_named_dir_match
 from .parser import parse_asset, parse_file, renumber_specials
 from .pattern import annotate_pattern, prepare_patterns
 from .rules import Rule
-from .throttle import scan_dir_delay_ms, sleep_jitter_ms
+from .throttle import (
+    is_low_io_for_paths,
+    scan_dir_delay_ms,
+    should_throttle_paths,
+    sleep_jitter_ms,
+)
 
 IGNORED_DIRS = {
     ".git", ".svn", "__MACOSX", "@eaDir", "$RECYCLE.BIN", "System Volume Information",
@@ -80,21 +85,26 @@ class _Context:
         self.special_videos: dict[Path, str] = {}
         self.ignored: list[dict] = []
         self.markers_written = 0
+        self.settings = settings
         # 网盘模式：一次扫描内复用目录列表，并用列表里已有的文件名判断标记文件，
         # 避免每个目录再多做两次 stat、特典目录再列一遍。
-        self.low_io = bool(settings.get("execution.network_drive_mode"))
+        self.low_io = is_low_io_for_paths(settings, root)
         self.scan_delay_ms = scan_dir_delay_ms(settings)
         self._dir_listed = 0
         self.dir_cache: dict[str, list[os.DirEntry]] = {}
 
     def entries(self, directory: Path) -> list[os.DirEntry] | None:
-        """返回排好序的目录项；网盘模式下同目录只列一次，并按目录间隔温和限速。"""
+        """返回排好序的目录项；网盘模式下同目录只列一次，并仅对命中网盘限速地址的目录限速。"""
         key = str(directory)
         if self.low_io:
             cached = self.dir_cache.get(key)
             if cached is not None:
                 return cached
-        if self.scan_delay_ms > 0 and self._dir_listed > 0:
+        if (
+            self.scan_delay_ms > 0
+            and self._dir_listed > 0
+            and should_throttle_paths(self.settings, directory)
+        ):
             sleep_jitter_ms(self.scan_delay_ms)
         try:
             with os.scandir(directory) as iterator:
@@ -214,6 +224,25 @@ def _walk(directory: Path, ctx: _Context, entries: list[os.DirEntry] | None = No
                 ctx.found.append((path, info.st_size))
 
 
+def _mark_special_folder_video(row: dict, folder_name: str) -> None:
+    """标记来自特典目录的视频：确保归类为 special（第 0 季），避免按自定义特典目录名漏判成正片或未知。"""
+    row["special_folder"] = folder_name
+    if row.get("kind") != "special":
+        row["kind"] = "special"
+        row["season"] = 0
+        fields = row.setdefault("fields", {})
+        fields["season"] = 0
+        if not row.get("special_type"):
+            row["special_type"] = "SP"
+            fields["special_type"] = "SP"
+        if row.get("special_no") is None and row.get("episode") is not None:
+            row["special_no"] = row["episode"]
+            fields["special_no"] = row["episode"]
+            if row.get("special_no_raw") is None:
+                row["special_no_raw"] = row["episode"]
+                fields["special_no_raw"] = row["episode"]
+
+
 def _target_excludes(group: dict, media_root: Path) -> set[Path]:
     """目标目录如果在源目录里面，扫描时跳过它，避免把自己产出的文件又扫进来。"""
     source = Path(group["source"]).expanduser().resolve()
@@ -285,7 +314,7 @@ def scan_groups(
                 rel_path = path.name
             special_folder = ctx.special_videos.get(path, "")
             if special_folder:
-                row["special_folder"] = special_folder
+                _mark_special_folder_video(row, special_folder)
             row["id"] = f"f{index:04d}"
             row["group_id"] = str(group["id"])
             index += 1
@@ -415,7 +444,7 @@ def scan_target_path(
             continue
         special_folder = ctx.special_videos.get(path, "")
         if special_folder:
-            row["special_folder"] = special_folder
+            _mark_special_folder_video(row, special_folder)
         row["id"] = f"f{index:04d}"
         row["group_id"] = str(group["id"])
         index += 1

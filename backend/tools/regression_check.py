@@ -5409,6 +5409,8 @@ def main() -> int:
             scraper_mod.sleep_jitter_ms = _spy_sleep
             conc_settings = {
                 **load_settings(),
+                "execution.network_drive_mode": True,
+                "execution.network_drive_paths": "",
                 "scraper.write_nfo": True,
                 "scraper.download_poster": False,
                 "scraper.download_fanart": False,
@@ -5716,6 +5718,360 @@ def main() -> int:
             and val_mv["rendered"] == "铃芽之旅 (2022) [1080p].mkv"
             and val_mv["rendered_path"].startswith("铃芽之旅 (2022)/"),
             f"ep={val_ep} sp={val_sp} mv={val_mv}",
+        )
+
+        # 18.13 网盘按地址限速 + 自定义作品根目录与季文件夹名称格式
+        from app.core.throttle import is_low_io_for_paths, should_throttle_paths  # noqa: E402
+        from app.core.preview_helpers import _season_folder, _show_folder  # noqa: E402
+
+        cloud_mount = media / "mount_115"
+        local_mount = media / "local_ssd"
+        (cloud_mount / "ShowA (2025)" / "Season 01").mkdir(parents=True, exist_ok=True)
+        (local_mount / "ShowB (2025)" / "Season 01").mkdir(parents=True, exist_ok=True)
+        (cloud_mount / "ShowA (2025)" / "Season 01" / "ShowA - S01E01.mkv").write_bytes(b"c")
+        (local_mount / "ShowB (2025)" / "Season 01" / "ShowB - S01E01.mkv").write_bytes(b"l")
+
+        scoped_net_settings = {
+            **load_settings(),
+            "execution.network_drive_mode": True,
+            "execution.network_drive_paths": str(cloud_mount),
+            "execution.item_delay_ms": 200,
+            "scraper.write_delay_ms": 150,
+            "scraper.write_concurrency": 1,
+            "scraper.write_nfo": True,
+            "scraper.download_poster": False,
+            "scraper.download_fanart": False,
+            "scraper.download_season_poster": False,
+            "scraper.download_episode_thumb": False,
+        }
+        scoped_net_off = {
+            **scoped_net_settings,
+            "execution.network_drive_mode": False,
+            "execution.workflow_force_network_drive": False,
+        }
+        both_off_no_paths = {
+            **scoped_net_off,
+            "execution.network_drive_paths": "",
+        }
+        wf_force_on = {
+            **scoped_net_off,
+            "execution.workflow_force_network_drive": True,
+        }
+        sleep_hits: list[int] = []
+        orig_sc_sleep = scraper_mod.sleep_jitter_ms
+        try:
+            scraper_mod.sleep_jitter_ms = lambda ms, jitter_ratio=0.2: (sleep_hits.append(ms) or 0.0)
+            scraper_mod.scrape_work(
+                show_root=local_mount / "ShowB (2025)",
+                meta={"media_type": "tv", "tmdb_id": 9101, "name": "本地番", "episodes": {}, "seasons": []},
+                video_entries=[
+                    {
+                        "target_path": str(local_mount / "ShowB (2025)" / "Season 01" / "ShowB - S01E01.mkv"),
+                        "season": 1,
+                        "episode": 1,
+                        "kind": "episode",
+                    }
+                ],
+                settings=scoped_net_settings,
+                boundary=local_mount,
+            )
+            local_hits = list(sleep_hits)
+            sleep_hits.clear()
+            scraper_mod.scrape_work(
+                show_root=cloud_mount / "ShowA (2025)",
+                meta={"media_type": "tv", "tmdb_id": 9102, "name": "云盘番", "episodes": {}, "seasons": []},
+                video_entries=[
+                    {
+                        "target_path": str(cloud_mount / "ShowA (2025)" / "Season 01" / "ShowA - S01E01.mkv"),
+                        "season": 1,
+                        "episode": 1,
+                        "kind": "episode",
+                    }
+                ],
+                settings=scoped_net_settings,
+                boundary=cloud_mount,
+            )
+            cloud_hits = list(sleep_hits)
+        finally:
+            scraper_mod.sleep_jitter_ms = orig_sc_sleep
+
+        check(
+            "网盘模式双触发逻辑：设置页按地址生效、工作流强制开启全路径生效、仅两边都未触发才关闭限速",
+            should_throttle_paths(scoped_net_settings, cloud_mount / "sub" / "a.mkv") is True
+            and should_throttle_paths(scoped_net_settings, local_mount / "a.mkv") is False
+            and should_throttle_paths(scoped_net_settings, local_mount / "a.mkv", cloud_mount / "b.mkv") is True
+            and should_throttle_paths(scoped_net_off, cloud_mount / "a.mkv") is False
+            and should_throttle_paths(both_off_no_paths, local_mount / "a.mkv") is False
+            and should_throttle_paths(wf_force_on, local_mount / "a.mkv") is True
+            and is_low_io_for_paths(wf_force_on, local_mount) is True
+            and is_low_io_for_paths(scoped_net_settings, cloud_mount) is True
+            and is_low_io_for_paths(scoped_net_settings, local_mount) is False
+            and local_hits == []
+            and cloud_hits == [150, 150],
+            f"local_hits={local_hits} cloud_hits={cloud_hits}",
+        )
+
+        custom_dir_settings = {
+            **load_settings(),
+            "naming.show_folder_template": "[{year}] {series}",
+            "naming.season_folder_template": "第{season:02}季",
+        }
+        custom_show_dir = _show_folder({"series": "葬送的芙莉莲", "year": 2023}, custom_dir_settings)
+        custom_season_dir = _season_folder({"series": "葬送的芙莉莲", "year": 2023}, 2, custom_dir_settings)
+        custom_video_path = local_mount / custom_show_dir / custom_season_dir / "葬送的芙莉莲 - S02E01.mkv"
+        inferred_root = scraper_mod.infer_show_root(
+            custom_video_path, local_mount, "tv", custom_dir_settings
+        )
+        val_show = route_validate_tpl(
+            ValidateRequest(
+                pattern="[{year}] {series}",
+                kind="show_folder",
+                season_folder_template="第{season:02}季",
+            )
+        )
+        val_season = route_validate_tpl(
+            ValidateRequest(
+                pattern="第{season:02}季",
+                kind="season_folder",
+                show_folder_template="[{year}] {series}",
+            )
+        )
+        check(
+            "自定义作品根目录与季文件夹格式：模板编辑实时预览、目录渲染与刮削根目录反推均正常",
+            custom_show_dir == "[2023] 葬送的芙莉莲"
+            and custom_season_dir == "第02季"
+            and inferred_root == local_mount / "[2023] 葬送的芙莉莲"
+            and val_show["rendered"] == "[2023] 葬送的芙莉莲"
+            and val_show["warnings"] == []
+            and val_season["rendered"] == "第01季"
+            and val_season["warnings"] == []
+            and "[2023] 葬送的芙莉莲/第01季/" in val_season["rendered_path"],
+            f"show={val_show} season={val_season} inferred={inferred_root}",
+        )
+
+        # 18.14 硬链接模式 + 特典文件夹视频进 Season 00：源文件零改动、特典视频硬链接进 Season 00、不重复复制到特典素材目录、冲突合并与撤销均安全
+        from app.api.routes_execute import (
+            ResolveChoice as HlResolveChoice,
+            ResolveRequest as HlResolveRequest,
+            UndoRequest as HlUndoRequest,
+            resolve as hl_route_resolve,
+            undo as hl_route_undo,
+        )
+        from app.core.operations import (
+            collect_extracted_by_folder as hl_collect_extracted,
+            manager as hl_manager,
+        )
+        from app.store import (
+            active_operation as hl_active_op,
+            operation_conflict_items as hl_op_conflicts,
+            set_operation_status as hl_set_op_status,
+        )
+
+        # 清掉前面批次单测留下的哑排队记录，避免阻塞本次冲突解决接口调用
+        while True:
+            stale = hl_active_op()
+            if not stale:
+                break
+            hl_set_op_status(str(stale["id"]), "cancelled")
+
+        hl_root = media / "hardlink_special_season"
+        hl_src = hl_root / "src"
+        hl_dst = hl_root / "dst"
+        hl_work = hl_src / "葬送的芙莉莲 (2023)"
+        hl_ep = hl_work / "葬送的芙莉莲 - S01E01.mkv"
+        hl_sp_video = hl_work / "SPs" / "NCOP1.mkv"
+        hl_sp_booklet = hl_work / "SPs" / "booklet.jpg"
+        hl_cd_video = hl_work / "CDs" / "01.mkv"
+        for p, body in [
+            (hl_ep, b"ep-01-bytes"),
+            (hl_sp_video, b"ncop-01-bytes"),
+            (hl_sp_booklet, b"booklet-bytes"),
+            (hl_cd_video, b"cd-video-01-bytes"),
+        ]:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(body)
+        hl_dst.mkdir(parents=True, exist_ok=True)
+
+        def _snapshot_tree(base: Path) -> list[tuple[str, bool, int, int]]:
+            snap: list[tuple[str, bool, int, int]] = []
+            for item in sorted(base.rglob("*")):
+                st = item.stat()
+                snap.append(
+                    (
+                        item.relative_to(base).as_posix(),
+                        item.is_dir(),
+                        st.st_ino,
+                        st.st_size if item.is_file() else 0,
+                    )
+                )
+            return snap
+
+        src_before = _snapshot_tree(hl_src)
+
+        hl_group = {
+            "id": "grp-hl-sp",
+            "name": "硬链接特典回归",
+            "source": str(hl_src),
+            "target": str(hl_dst),
+        }
+        hl_settings = {
+            **load_settings(),
+            "execution.transfer_mode": "hardlink",
+            "execution.special_video_policy": "season",
+            "execution.keep_empty_dirs": False,
+            "parse.ignore_special_dirs": True,
+            "parse.write_ignore_markers": True,
+            "scraper.enabled": False,
+        }
+        hl_scan = scan_groups([hl_group], media, hl_settings, list_rules())
+        apply_identification(hl_scan, [], hl_settings)
+        # 确保视频归属与特典目录归属就绪
+        hl_work_id = ""
+        for frow in hl_scan["files"]:
+            if frow.get("category") == "video":
+                ident = frow.setdefault("identify", {})
+                if not hl_work_id and ident.get("work_id"):
+                    hl_work_id = str(ident["work_id"])
+        hl_work_id = hl_work_id or "w-hl-frieren"
+        for frow in hl_scan["files"]:
+            if frow.get("category") == "video":
+                frow["identify"] = {
+                    "work_id": hl_work_id,
+                    "title": "葬送的芙莉莲",
+                    "year": 2023,
+                    "confidence": "confirmed",
+                    "source": "test",
+                    "segment": "",
+                    "needs_confirm": False,
+                }
+                frow["fields"]["series"] = "葬送的芙莉莲"
+                frow["fields"]["year"] = 2023
+        hl_scan["special_decisions"] = {
+            f"grp-hl-sp:{entry['path']}": {
+                "work_id": hl_work_id,
+                "title": "葬送的芙莉莲",
+                "year": 2023,
+            }
+            for entry in hl_scan.get("ignored_dirs") or []
+            if entry.get("reason") == "special"
+        }
+        hl_preset = load_preset(None)
+        hl_preview = build_preview(hl_scan, hl_preset, hl_settings)
+        hl_plan = build_plan(hl_preview["rows"])
+        hl_extracted = hl_collect_extracted(hl_preview["rows"])
+
+        save_settings(hl_settings)
+        hl_op_id, _ = create_operation(
+            scan_id=None,
+            preset_id=hl_preset["id"],
+            preset_name=hl_preset["name"],
+            items=hl_plan,
+            groups=[hl_group],
+            policy="skip",
+            transfer_mode="hardlink",
+            extra_summary={"extracted_by_folder": hl_extracted} if hl_extracted else None,
+        )
+        hl_manager.start(hl_op_id, "skip", False, "hardlink")
+        for _ in range(200):
+            if not hl_manager.running():
+                break
+            time.sleep(0.02)
+
+        hl_show_dst = hl_dst / "葬送的芙莉莲 (2023)"
+        season01_files = sorted((hl_show_dst / "Season 01").glob("*.mkv")) if (hl_show_dst / "Season 01").exists() else []
+        season00_files = sorted((hl_show_dst / "Season 00").glob("*.mkv")) if (hl_show_dst / "Season 00").exists() else []
+        dst_sp_dir = hl_show_dst / "SPs"
+        dst_cd_dir = hl_show_dst / "CDs"
+        src_after = _snapshot_tree(hl_src)
+
+        sp_linked_in_s00 = any(os.path.samefile(hl_sp_video, f) for f in season00_files)
+        cd_linked_in_s00 = any(os.path.samefile(hl_cd_video, f) for f in season00_files)
+        ep_linked_in_s01 = len(season01_files) == 1 and os.path.samefile(hl_ep, season01_files[0])
+        booklet_linked = (dst_sp_dir / "booklet.jpg").exists() and os.path.samefile(
+            hl_sp_booklet, dst_sp_dir / "booklet.jpg"
+        )
+        no_dup_in_sp = not (dst_sp_dir / "NCOP1.mkv").exists()
+        no_empty_cd_dir = not dst_cd_dir.exists()
+
+        check(
+            "硬链接 + 特典进 Season 00：所有特典视频（含 CDs 内数字命名视频）硬链接到 Season 00 且源文件零改动",
+            ep_linked_in_s01
+            and sp_linked_in_s00
+            and cd_linked_in_s00
+            and booklet_linked
+            and no_dup_in_sp
+            and no_empty_cd_dir
+            and hl_sp_video.stat().st_nlink == 2
+            and hl_cd_video.stat().st_nlink == 2
+            and hl_ep.stat().st_nlink == 2
+            and hl_sp_booklet.stat().st_nlink == 2
+            and src_before == src_after,
+            f"s01={[p.name for p in season01_files]} s00={[p.name for p in season00_files]} "
+            f"sp_dir={sorted(p.name for p in dst_sp_dir.glob('*')) if dst_sp_dir.exists() else []} "
+            f"cd_exists={dst_cd_dir.exists()} src_same={src_before == src_after}",
+        )
+
+        # 验证冲突合并场景：目标 SPs 已存在时，合并不会把已抽进 Season 00 的视频再硬链接进 SPs，且源文件仍零改动
+        (dst_sp_dir / "booklet.jpg").unlink()
+        (dst_sp_dir / "existing_extra.txt").write_text("keep", encoding="utf-8")
+        hl_preview2 = build_preview(hl_scan, hl_preset, hl_settings)
+        hl_plan2 = build_plan(hl_preview2["rows"])
+        hl_op2_id, _ = create_operation(
+            scan_id=None,
+            preset_id=hl_preset["id"],
+            preset_name=hl_preset["name"],
+            items=hl_plan2,
+            groups=[hl_group],
+            policy="skip",
+            transfer_mode="hardlink",
+            extra_summary={"extracted_by_folder": hl_collect_extracted(hl_preview2["rows"])},
+        )
+        hl_manager.start(hl_op2_id, "skip", False, "hardlink")
+        for _ in range(200):
+            if not hl_manager.running():
+                break
+            time.sleep(0.02)
+        op2_conflicts = hl_op_conflicts(hl_op2_id)
+        folder_conflict_seq = next(
+            (int(it["seq"]) for it in op2_conflicts if it.get("category") == "folder"),
+            None,
+        )
+        if folder_conflict_seq is not None:
+            hl_route_resolve(
+                hl_op2_id,
+                HlResolveRequest(
+                    choices=[HlResolveChoice(seq=folder_conflict_seq, action="merge-skip")],
+                    keep_empty_dirs=False,
+                ),
+            )
+            for _ in range(200):
+                if not hl_manager.running():
+                    break
+                time.sleep(0.02)
+        src_after_merge = _snapshot_tree(hl_src)
+        check(
+            "硬链接 + 特典进 Season 00 文件夹冲突合并：不重复硬链接已抽走的视频，源目录依然零改动",
+            folder_conflict_seq is not None
+            and (dst_sp_dir / "booklet.jpg").exists()
+            and os.path.samefile(hl_sp_booklet, dst_sp_dir / "booklet.jpg")
+            and not (dst_sp_dir / "NCOP1.mkv").exists()
+            and src_before == src_after_merge,
+            f"seq={folder_conflict_seq} sp_files={sorted(p.name for p in dst_sp_dir.glob('*'))} src_same={src_before == src_after_merge}",
+        )
+
+        # 验证硬链接撤销：只移除目标硬链接，源文件毫发无伤
+        hl_route_undo(hl_op_id, HlUndoRequest(keep_empty_dirs=False))
+        src_after_undo = _snapshot_tree(hl_src)
+        check(
+            "硬链接 + 特典进 Season 00 撤销：仅删除目标硬链接，源目录完全不变",
+            not (hl_show_dst / "Season 00").exists()
+            and not (hl_show_dst / "Season 01").exists()
+            and hl_sp_video.exists()
+            and hl_cd_video.exists()
+            and hl_ep.exists()
+            and hl_sp_booklet.exists()
+            and src_before == src_after_undo,
+            f"src_same={src_before == src_after_undo}",
         )
 
         passed = sum(1 for _, ok, _ in CHECKS if ok)

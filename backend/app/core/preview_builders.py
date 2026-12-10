@@ -12,6 +12,7 @@ from .preview_helpers import (
     _group_for,
     _rel_parts,
     _safe_component,
+    _season_folder,
     _season_number,
     _season_override_for,
     _show_folder,
@@ -36,6 +37,8 @@ def _build_video(
     if kind == "special":
         # 特典统一放进特典季目录，文件名里的季号也固定为 0，避免 S01 与 Season 00 不一致
         fields["season"] = 0
+        if not str(fields.get("special_type") or "").strip():
+            fields["special_type"] = "SP"
         if special_no_override is not None:
             fields["special_no"] = special_no_override
         else:
@@ -106,7 +109,7 @@ def _build_video(
                     if isinstance(season_override, int)
                     else _season_number(row, kind, settings)
                 )
-                out_dir = target_root / folder / f"Season {season:02d}"
+                out_dir = target_root / folder / _season_folder(fields, season, settings)
 
     if not errors and out_dir is not None and name:
         target = out_dir / name
@@ -328,8 +331,9 @@ def _build_collection(
             item["status"] = "error"
             item["messages"] = ["未能生成作品文件夹（作品名和年份都为空）"]
             return item
-        target = target_root / folder / f"Season {season:02d}" / original.name
-        item["messages"] = [f"按你的选择作为整季合集放进 Season {season:02d}（保留原文件名）"]
+        season_dir = _season_folder(fields, season, settings)
+        target = target_root / folder / season_dir / original.name
+        item["messages"] = [f"按你的选择作为整季合集放进 {season_dir}（保留原文件名）"]
 
     if target == original:
         item["messages"] = item["messages"] + ["已经在目标位置，无需移动"]

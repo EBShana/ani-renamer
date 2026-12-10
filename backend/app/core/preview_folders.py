@@ -164,6 +164,7 @@ def _compute_show_roots(
     built: dict[str, dict],
     specials_name: str,
     special_video_policy: str,
+    settings: dict | None = None,
 ) -> tuple[
     dict[tuple[str, str], Path],
     dict[tuple[str, str], Path],
@@ -182,7 +183,7 @@ def _compute_show_roots(
             continue
         group_id = str(row.get("group_id") or "")
         key, _ = _split_rel(str(row.get("rel_path") or ""))
-        root = _show_root(Path(item["new_path"]), specials_name)
+        root = _show_root(Path(item["new_path"]), specials_name, settings)
         root_str = str(root)
         work_roots.setdefault((group_id, key), Counter())[root_str] += 1
         parent_roots.setdefault((group_id, str(row.get("parent") or "")), Counter())[root_str] += 1
@@ -247,7 +248,7 @@ def _build_folder_rows(
         videos_by_group.setdefault(gid, []).append(
             (
                 _rel_parts(str(row.get("rel_path") or "")),
-                _show_root(Path(item["new_path"]), specials_name),
+                _show_root(Path(item["new_path"]), specials_name, settings),
             )
         )
 

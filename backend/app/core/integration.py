@@ -53,12 +53,23 @@ from .executor import (
     normalize_transfer_mode,
 )
 from .metadata import USER_AGENT, MetadataError, download_binary
-from .operations import _write_move_markers, build_plan, build_summary, create_operation
+from .operations import (
+    _write_move_markers,
+    build_plan,
+    build_summary,
+    collect_extracted_by_folder,
+    create_operation,
+)
 from .preview import build_preview, load_preset
 from .scan_store import put_scan, save_scan
 from .scanner import ScanError, resolve_entry, scan_target_path
 from .scraper import fetch_merged_metadata, infer_show_root, scrape_work
-from .throttle import item_delay_ms as configured_item_delay_ms, sleep_jitter_ms
+from .throttle import (
+    is_low_io_for_paths,
+    item_delay_ms as configured_item_delay_ms,
+    should_throttle_paths,
+    sleep_jitter_ms,
+)
 
 
 class IntegrationError(Exception):
@@ -822,6 +833,16 @@ def run_ingest(
             if wf_label
             else f"{preset['name']}（外部联动）"
         )
+        extracted_by_folder = collect_extracted_by_folder(preview_rows)
+        extra_summary_data: dict[str, Any] = {
+            "source": "integration",
+            "job_id": job_id,
+            "external_ref": external_ref,
+            "scrape_requested": effective_scrape,
+            **preset_meta,
+        }
+        if extracted_by_folder:
+            extra_summary_data["extracted_by_folder"] = extracted_by_folder
         operation_id, _ = create_operation(
             scan_id=scan_id,
             preset_id=preset["id"],
@@ -830,18 +851,17 @@ def run_ingest(
             groups=groups_snapshot,
             policy=effective_policy,
             transfer_mode=effective_mode,
-            extra_summary={
-                "source": "integration",
-                "job_id": job_id,
-                "external_ref": external_ref,
-                "scrape_requested": effective_scrape,
-                **preset_meta,
-            },
+            extra_summary=extra_summary_data,
         )
 
         # 同步逐条执行（单作品一般 1~24 集，硬链接毫秒级完成，方便外部工具直接拿到结果）
         group_map = build_group_map(groups_snapshot, media_root)
-        low_io = bool(settings.get("execution.network_drive_mode"))
+        low_io = is_low_io_for_paths(
+            settings,
+            resolved_path,
+            group.get("source"),
+            group.get("target"),
+        )
         per_item_delay = configured_item_delay_ms(settings)
         index = DirIndex(low_io=low_io)
         op_now = get_operation(operation_id) or {}
@@ -892,11 +912,13 @@ def run_ingest(
                         "ep_title": fields.get("ep_title") or "",
                     }
                 )
-            if per_item_delay > 0:
+            if per_item_delay > 0 and should_throttle_paths(
+                settings, item.get("original_path"), final_target or item.get("target_path")
+            ):
                 sleep_jitter_ms(per_item_delay)
 
         try:
-            _write_move_markers(operation_id)
+            _write_move_markers(operation_id, settings=settings, transfer_mode=effective_mode)
         except Exception:
             pass
 
@@ -914,7 +936,7 @@ def run_ingest(
                     group_source=group_source_path,
                     media_root=media_root,
                     low_io=low_io,
-                    delay_ms=per_item_delay,
+                    delay_ms=per_item_delay if should_throttle_paths(settings, resolved_path) else 0,
                 )
             except Exception:
                 pass
@@ -928,7 +950,7 @@ def run_ingest(
         if effective_scrape and done_videos_for_scrape:
             boundary = Path(str(group.get("target") or group.get("source") or media_root))
             first_video = Path(str(done_videos_for_scrape[0]["target_path"]))
-            show_root = infer_show_root(first_video, boundary, final_media_type)
+            show_root = infer_show_root(first_video, boundary, final_media_type, settings)
             res = scrape_work(
                 show_root=show_root,
                 meta=meta,

@@ -14,6 +14,7 @@ from ..config import (
     write_integration_workflow_preset_id,
 )
 from ..core.preview import KINDS, build_preview, load_preset
+from ..core.preview_helpers import _season_folder, _show_folder
 from ..core.scan_store import build_samples, get_scan
 from ..core.template import build_filename, validate_template
 from ..store import (
@@ -308,6 +309,8 @@ class ValidateRequest(BaseModel):
     pattern: str
     output_mode: str = "filename"
     kind: str = "episode"
+    show_folder_template: str | None = None
+    season_folder_template: str | None = None
 
 
 _VALIDATE_SAMPLE_FIELDS: dict[str, dict] = {
@@ -322,12 +325,13 @@ _VALIDATE_SAMPLE_FIELDS: dict[str, dict] = {
         "group": "VCB-Studio",
         "resolution": "1080p",
         "source": "BDRip",
-        "video_codec": "HEVC",
-        "audio_codec": "FLAC",
+        "codec": "HEVC",
+        "audio": "FLAC",
         "bit_depth": "10bit",
-        "edition": "Ma10p",
+        "edition": "On Air",
         "version": "",
-        "language": "CHS",
+        "sub_lang": "CHS",
+        "tmdb_id": "209867",
         "ext": "mkv",
         "original_stem": "[VCB-Studio] Sousou no Frieren [01][Ma10p_1080p][x265_flac]",
     },
@@ -345,12 +349,13 @@ _VALIDATE_SAMPLE_FIELDS: dict[str, dict] = {
         "group": "VCB-Studio",
         "resolution": "1080p",
         "source": "BDRip",
-        "video_codec": "HEVC",
-        "audio_codec": "FLAC",
+        "codec": "HEVC",
+        "audio": "FLAC",
         "bit_depth": "10bit",
-        "edition": "Ma10p",
+        "edition": "On Air",
         "version": "",
-        "language": "CHS",
+        "sub_lang": "CHS",
+        "tmdb_id": "209867",
         "ext": "mkv",
         "original_stem": "[VCB-Studio] Sousou no Frieren [NCOP01][Ma10p_1080p]",
     },
@@ -365,12 +370,13 @@ _VALIDATE_SAMPLE_FIELDS: dict[str, dict] = {
         "group": "VCB-Studio",
         "resolution": "1080p",
         "source": "BDRip",
-        "video_codec": "HEVC",
-        "audio_codec": "FLAC",
+        "codec": "HEVC",
+        "audio": "FLAC",
         "bit_depth": "10bit",
-        "edition": "Ma10p",
+        "edition": "IMAX",
         "version": "",
-        "language": "CHS",
+        "sub_lang": "CHS",
+        "tmdb_id": "916224",
         "ext": "mkv",
         "original_stem": "[VCB-Studio] Suzume no Tojimari [Ma10p_1080p][x265_flac]",
     },
@@ -378,6 +384,24 @@ _VALIDATE_SAMPLE_FIELDS: dict[str, dict] = {
 
 
 def _render_validate_preview(pattern: str, kind: str, settings: dict) -> tuple[str, str]:
+    if kind == "show_folder":
+        sample_fields = _VALIDATE_SAMPLE_FIELDS["episode"]
+        effective = {**settings, "naming.show_folder_template": pattern}
+        folder = _show_folder(sample_fields, effective)
+        if not folder:
+            return "", ""
+        season_dir = _season_folder(sample_fields, 1, effective)
+        return folder, f"{folder}/{season_dir}/葬送的芙莉莲 - S01E01 [1080p].mkv"
+
+    if kind == "season_folder":
+        sample_fields = _VALIDATE_SAMPLE_FIELDS["episode"]
+        effective = {**settings, "naming.season_folder_template": pattern}
+        season_dir = _season_folder(sample_fields, 1, effective)
+        if not season_dir:
+            return "", ""
+        folder = _show_folder(sample_fields, effective)
+        return season_dir, f"{folder}/{season_dir}/葬送的芙莉莲 - S01E01 [1080p].mkv"
+
     norm_kind = kind if kind in _VALIDATE_SAMPLE_FIELDS else "episode"
     sample_fields = _VALIDATE_SAMPLE_FIELDS[norm_kind]
     sample_row = {"kind": norm_kind, "fields": sample_fields}
@@ -388,7 +412,7 @@ def _render_validate_preview(pattern: str, kind: str, settings: dict) -> tuple[s
         return "", ""
     if bool(settings.get("naming.preserve_structure", False)):
         return rendered, f"<原相对目录>/{rendered}"
-    folder = f"{sample_fields['series']} ({sample_fields['year']})"
+    folder = _show_folder(sample_fields, settings)
     specials_dir = str(settings.get("naming.specials_dir") or "Season 00").strip() or "Season 00"
     if norm_kind == "special":
         return rendered, f"{folder}/{specials_dir}/{rendered}"
@@ -396,13 +420,23 @@ def _render_validate_preview(pattern: str, kind: str, settings: dict) -> tuple[s
         if str(settings.get("naming.movie_layout") or "folder") == "special":
             return rendered, f"{folder}/{specials_dir}/{rendered}"
         return rendered, f"{folder}/{rendered}"
-    return rendered, f"{folder}/Season 01/{rendered}"
+    season_dir = _season_folder(sample_fields, 1, settings)
+    return rendered, f"{folder}/{season_dir}/{rendered}"
 
 
 @router.post("/templates/validate")
 def validate(payload: ValidateRequest) -> dict:
-    settings = load_settings()
+    settings = dict(load_settings())
+    if payload.show_folder_template is not None:
+        settings["naming.show_folder_template"] = payload.show_folder_template
+    if payload.season_folder_template is not None:
+        settings["naming.season_folder_template"] = payload.season_folder_template
     result = validate_template(payload.pattern, payload.output_mode, settings)
+    if payload.kind in ("show_folder", "season_folder"):
+        # 文件夹模板不需要扩展名，过滤掉关于 {ext} 的提示
+        result["warnings"] = [
+            msg for msg in (result.get("warnings") or []) if "{ext}" not in str(msg)
+        ]
     rendered, rendered_path = _render_validate_preview(payload.pattern, payload.kind, settings)
     result["rendered"] = rendered
     result["rendered_path"] = rendered_path
@@ -414,6 +448,8 @@ class PreviewRequest(BaseModel):
     preset_id: str | None = None
     naming_preset_id: str | None = None
     templates: dict[str, TemplateSpec] | None = None
+    show_folder_template: str | None = None
+    season_folder_template: str | None = None
     file_ids: list[str] | None = None
     folder_ids: list[str] | None = None
     subtitle_mode: str | None = None
@@ -458,8 +494,12 @@ def _track_preview(scan_id: str, result: dict, naming_preset_id: str) -> None:
 
 @router.post("/preview")
 def preview(payload: PreviewRequest) -> dict:
-    # 设置页是唯一权威：命名预设只提供模板与命名选项快照
-    settings = load_settings()
+    # 设置页是唯一权威：命名预设只提供模板与命名选项快照；编辑中的目录格式草稿仅用于本次预览
+    settings = dict(load_settings())
+    if payload.show_folder_template is not None:
+        settings["naming.show_folder_template"] = payload.show_folder_template
+    if payload.season_folder_template is not None:
+        settings["naming.season_folder_template"] = payload.season_folder_template
 
     preset = load_preset(payload.naming_preset_id or payload.preset_id)
     if preset is None:

@@ -234,11 +234,18 @@ const historyColumns = (
 ];
 
 
-const KIND_TABS: { key: Kind; label: string }[] = [
+type EditorTab = Kind | "show_folder" | "season_folder";
+
+const EDITOR_TABS: { key: EditorTab; label: string }[] = [
   { key: "episode", label: "剧集" },
   { key: "special", label: "特典" },
   { key: "movie", label: "剧场版" },
+  { key: "show_folder", label: "作品根目录" },
+  { key: "season_folder", label: "季文件夹" },
 ];
+
+const DEFAULT_SHOW_FOLDER_TPL = "{series} ({year})";
+const DEFAULT_SEASON_FOLDER_TPL = "Season {season:02}";
 
 const STATUS_TAGS: Record<string, { color: string; label: string }> = {
   ok: { color: "green", label: "可执行" },
@@ -292,7 +299,11 @@ export default function TemplatePage({
   const [checkedEntries, setCheckedEntries] = useState<string[]>([]);
   const [filters, setFilters] = useState<ListFilterValue>(EMPTY_FILTER);
   const [draft, setDraft] = useState<NamingPreset | null>(null);
-  const [kind, setKind] = useState<Kind>("episode");
+  const [kind, setKind] = useState<EditorTab>("episode");
+  const [folderDraft, setFolderDraft] = useState({
+    show_folder_template: DEFAULT_SHOW_FOLDER_TPL,
+    season_folder_template: DEFAULT_SEASON_FOLDER_TPL,
+  });
   const [fields, setFields] = useState<FieldPayload | null>(null);
   const [validation, setValidation] = useState<{
     errors: string[];
@@ -434,7 +445,17 @@ export default function TemplatePage({
     }
     api
       .config()
-      .then((result) => setConfigValues(result.values))
+      .then((result) => {
+        setConfigValues(result.values);
+        setFolderDraft({
+          show_folder_template: String(
+            result.values["naming.show_folder_template"] ?? DEFAULT_SHOW_FOLDER_TPL,
+          ),
+          season_folder_template: String(
+            result.values["naming.season_folder_template"] ?? DEFAULT_SEASON_FOLDER_TPL,
+          ),
+        });
+      })
       .catch(() => {
         // 读取设置失败时使用后端默认策略，不阻塞预览
       });
@@ -456,6 +477,8 @@ export default function TemplatePage({
     ["auto_episode_padding", "naming.auto_episode_padding"],
     ["max_filename_bytes", "naming.max_filename_bytes"],
     ["forbidden_chars", "naming.forbidden_chars"],
+    ["show_folder_template", "naming.show_folder_template"],
+    ["season_folder_template", "naming.season_folder_template"],
     ["specials_dir", "naming.specials_dir"],
     ["preserve_structure", "naming.preserve_structure"],
     ["movie_layout", "naming.movie_layout"],
@@ -471,9 +494,14 @@ export default function TemplatePage({
     const current =
       namingPresets.find((item) => item.id === namingPresetId) ?? null;
     if (!current) return { options: 0, templates: 0 };
+    const effectiveConfigValues: Record<string, unknown> = {
+      ...configValues,
+      "naming.show_folder_template": folderDraft.show_folder_template,
+      "naming.season_folder_template": folderDraft.season_folder_template,
+    };
     const options = NAMING_OPTION_SETTINGS.filter(([option, setting]) => {
       const saved = current.options?.[option];
-      const live = configValues[setting];
+      const live = effectiveConfigValues[setting];
       if (saved === undefined || live === undefined) return false;
       return String(saved) !== String(live);
     }).length;
@@ -483,7 +511,7 @@ export default function TemplatePage({
         JSON.stringify(draft?.templates?.[kindKey] ?? {}),
     ).length;
     return { options, templates };
-  }, [namingPresets, namingPresetId, configValues, draft]);
+  }, [namingPresets, namingPresetId, configValues, folderDraft, draft]);
 
   const namingDirtyTotal = namingDirty.options + namingDirty.templates;
 
@@ -503,15 +531,21 @@ export default function TemplatePage({
   );
 
   const validateReqRef = useRef(0);
-  const currentPattern = draft?.templates[kind]?.pattern ?? "";
-  const currentOutputMode = draft?.templates[kind]?.output_mode ?? "filename";
+  const isFolderTab = kind === "show_folder" || kind === "season_folder";
+  const currentPattern =
+    kind === "show_folder"
+      ? folderDraft.show_folder_template
+      : kind === "season_folder"
+        ? folderDraft.season_folder_template
+        : (draft?.templates[kind]?.pattern ?? "");
+  const currentOutputMode = isFolderTab ? "filename" : (draft?.templates[kind]?.output_mode ?? "filename");
 
   useEffect(() => {
     if (!draft) return;
     const seq = ++validateReqRef.current;
     const timer = window.setTimeout(async () => {
       try {
-        const checked = await api.validate(currentPattern, currentOutputMode, kind);
+        const checked = await api.validate(currentPattern, currentOutputMode, kind, folderDraft);
         if (seq !== validateReqRef.current) return;
         setValidation(checked);
       } catch {
@@ -519,7 +553,15 @@ export default function TemplatePage({
       }
     }, 180);
     return () => window.clearTimeout(timer);
-  }, [draftId, currentPattern, currentOutputMode, kind, configValues]);
+  }, [
+    draftId,
+    currentPattern,
+    currentOutputMode,
+    kind,
+    folderDraft.show_folder_template,
+    folderDraft.season_folder_template,
+    configValues,
+  ]);
 
   useEffect(() => {
     if (!draft) return;
@@ -531,6 +573,8 @@ export default function TemplatePage({
           scan_id: scan?.scan_id,
           naming_preset_id: draft.id,
           templates: draft.templates,
+          show_folder_template: folderDraft.show_folder_template,
+          season_folder_template: folderDraft.season_folder_template,
           file_ids: hasQueue
             ? previewEntries.flatMap((entry) => (entry.is_folder ? [] : entry.file_ids))
             : undefined,
@@ -560,7 +604,18 @@ export default function TemplatePage({
       }
     }, 450);
     return () => window.clearTimeout(timer);
-  }, [draftId, draftTemplatesKey, kind, scan?.scan_id, configValues, hasQueue, previewEntryIds, previewNonce]);
+  }, [
+    draftId,
+    draftTemplatesKey,
+    folderDraft.show_folder_template,
+    folderDraft.season_folder_template,
+    kind,
+    scan?.scan_id,
+    configValues,
+    hasQueue,
+    previewEntryIds,
+    previewNonce,
+  ]);
 
   const updateConfig = async (patch: Record<string, unknown>) => {
     const changed = Object.entries(patch).some(([key, value]) => configValues[key] !== value);
@@ -576,7 +631,8 @@ export default function TemplatePage({
     }
   };
 
-  const currentTemplate: TemplateSpec | null = draft ? draft.templates[kind] : null;
+  const currentTemplate: TemplateSpec | null =
+    draft && !isFolderTab ? draft.templates[kind] : null;
 
   const groupedFields = useMemo(() => {
     if (!fields) return [];
@@ -602,27 +658,56 @@ export default function TemplatePage({
     );
   };
 
+  const updateActivePattern = (nextPattern: string) => {
+    if (kind === "show_folder") {
+      setFolderDraft((prev) => ({ ...prev, show_folder_template: nextPattern }));
+      return;
+    }
+    if (kind === "season_folder") {
+      setFolderDraft((prev) => ({ ...prev, season_folder_template: nextPattern }));
+      return;
+    }
+    patchTemplate(kind, { pattern: nextPattern });
+  };
+
   const insertVariable = (key: string) => {
     if (!draft) return;
     const element = editorRef.current;
-    const pattern = draft.templates[kind].pattern;
+    const pattern = currentPattern;
     const start = element?.selectionStart ?? pattern.length;
     const end = element?.selectionEnd ?? start;
     const token = `{${key}}`;
     const next = pattern.slice(0, start) + token + pattern.slice(end);
-    patchTemplate(kind, { pattern: next });
+    updateActivePattern(next);
     window.requestAnimationFrame(() => {
       element?.focus();
       element?.setSelectionRange(start + token.length, start + token.length);
     });
   };
 
+  const syncFolderTemplatesToConfig = async () => {
+    const showChanged =
+      String(configValues["naming.show_folder_template"] ?? DEFAULT_SHOW_FOLDER_TPL) !==
+      folderDraft.show_folder_template;
+    const seasonChanged =
+      String(configValues["naming.season_folder_template"] ?? DEFAULT_SEASON_FOLDER_TPL) !==
+      folderDraft.season_folder_template;
+    if (!showChanged && !seasonChanged) return;
+    const saved = await api.saveConfig({
+      ...configValues,
+      "naming.show_folder_template": folderDraft.show_folder_template,
+      "naming.season_folder_template": folderDraft.season_folder_template,
+    });
+    skipConfigFetchRef.current = true;
+    setConfigValues(saved.values);
+  };
+
   const handleSave = async () => {
     if (!draft) return;
     setSaving(true);
     try {
-      // 不传 options：后端会把当前设置里的命名部分存进这份命名预设，
-      // 保存后「已修改」自然回到「和预设一致」。
+      // 先把目录格式草稿写入设置，再保存命名预设快照，确保模板与目录格式同步落盘
+      await syncFolderTemplatesToConfig();
       await api.updateNamingPreset(draft.id, {
         name: draft.name,
         library_profile: draft.library_profile,
@@ -630,7 +715,7 @@ export default function TemplatePage({
       });
       await reloadNamingPresets(draft.id);
       onSettingsChanged();
-      message.success("命名预设已保存（模板 + 当前命名选项）");
+      message.success("命名预设已保存（文件名模板 + 目录格式 + 命名选项）");
     } catch (error) {
       message.error(`保存失败：${(error as Error).message}`);
     } finally {
@@ -641,12 +726,14 @@ export default function TemplatePage({
   const handleSaveAs = async () => {
     if (!draft) return;
     try {
+      await syncFolderTemplatesToConfig();
       const created = await api.createNamingPreset({
         name: saveAsName.trim() || `${draft.name} 副本`,
         library_profile: draft.library_profile,
         templates: draft.templates,
       });
       await reloadNamingPresets(created.id);
+      onSettingsChanged();
       setSaveAsOpen(false);
       setSaveAsName("");
       message.success("已另存为新命名预设");
@@ -817,6 +904,8 @@ export default function TemplatePage({
         scan_id: scan.scan_id,
         naming_preset_id: draft.id,
         templates: draft.templates,
+        show_folder_template: folderDraft.show_folder_template,
+        season_folder_template: folderDraft.season_folder_template,
         file_ids: queue ? selectedFileIds : undefined,
         folder_ids: queue ? selectedFolderIds : undefined,
         confirm_risks: confirmRisks,
@@ -1547,8 +1636,8 @@ export default function TemplatePage({
           <Segmented
             size="small"
             value={kind}
-            onChange={(value) => setKind(value as Kind)}
-            options={KIND_TABS.map((item) => ({ label: item.label, value: item.key }))}
+            onChange={(value) => setKind(value as EditorTab)}
+            options={EDITOR_TABS.map((item) => ({ label: item.label, value: item.key }))}
           />
         }
       >
@@ -1566,14 +1655,24 @@ export default function TemplatePage({
             <textarea
               ref={editorRef}
               className="template-editor"
-              value={currentTemplate?.pattern ?? ""}
-              onChange={(event) => patchTemplate(kind, { pattern: event.target.value })}
+              value={currentPattern}
+              onChange={(event) => updateActivePattern(event.target.value)}
               spellCheck={false}
-              placeholder="例如 {series} - S{season:02}E{episode:02}"
+              placeholder={
+                kind === "show_folder"
+                  ? "例如 {series} ({year}) 或 [{year}] {series}"
+                  : kind === "season_folder"
+                    ? "例如 Season {season:02} 或 第{season:02}季"
+                    : "例如 {series} - S{season:02}E{episode:02}"
+              }
             />
             <div style={{ marginTop: 6 }}>
               <Text type="secondary" style={{ fontSize: 12 }}>
-                只编辑文件名；目录按规范自动生成。支持 {"{变量}"} 与 {"{变量:02}"} 补零，空值自动折叠。
+                {kind === "show_folder"
+                  ? "编辑作品根目录文件夹名；支持 {series}、{original_title}、{year}、{tmdb_id} 等变量，空值自动折叠。"
+                  : kind === "season_folder"
+                    ? "编辑正片季文件夹名；支持 {season}、{season:02} 等变量，特典季由下方「特典目录名」控制。"
+                    : "编辑文件名；支持 {变量} 与 {变量:02} 补零，空值自动折叠。"}
               </Text>
             </div>
             <div
@@ -1590,7 +1689,7 @@ export default function TemplatePage({
                   模板效果预览
                 </Text>
                 <Tag color="blue" style={{ marginInlineEnd: 0, fontSize: 11 }}>
-                  {KIND_TABS.find((item) => item.key === kind)?.label ?? "正片"}示例
+                  {EDITOR_TABS.find((item) => item.key === kind)?.label ?? "剧集"}示例
                 </Tag>
               </Space>
               {validation.rendered ? (
@@ -1617,15 +1716,16 @@ export default function TemplatePage({
                 </Text>
               )}
               {(() => {
-                const liveRow = !preview?.is_sample
-                  ? (preview?.rows ?? []).find(
-                      (row) =>
-                        row.category === "video" &&
-                        row.kind === kind &&
-                        row.action === "rename" &&
-                        row.new_name,
-                    )
-                  : undefined;
+                const liveRow =
+                  !preview?.is_sample && !isFolderTab
+                    ? (preview?.rows ?? []).find(
+                        (row) =>
+                          row.category === "video" &&
+                          row.kind === kind &&
+                          row.action === "rename" &&
+                          row.new_name,
+                      )
+                    : undefined;
                 if (!liveRow) return null;
                 return (
                   <div

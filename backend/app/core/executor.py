@@ -65,16 +65,21 @@ def normalize_transfer_mode(value: object) -> str:
     return text if text in TRANSFER_MODES else "move"
 
 
-def _hardlink_dir(source: Path, target: Path, index: DirIndex | None = None) -> None:
-    """硬链接模式下的目录整理：逐个硬链接目录内可见文件，不改动源目录。"""
-    if index is not None:
-        index.ensure_dir(target)
-    else:
-        target.mkdir(parents=True, exist_ok=True)
+def _hardlink_dir(
+    source: Path,
+    target: Path,
+    index: DirIndex | None = None,
+    exclude: set[str] | None = None,
+) -> None:
+    """硬链接模式下的目录整理：逐个硬链接目录内可见文件，不改动源目录，跳过已单独抽走的特典视频。"""
+    excluded = exclude or set()
+    created_any = False
     for child in sorted(source.rglob("*")):
         if child.is_dir():
             continue
         if child.name.startswith("."):
+            continue
+        if str(child) in excluded:
             continue
         relative = child.relative_to(source)
         dest = target / relative
@@ -83,8 +88,14 @@ def _hardlink_dir(source: Path, target: Path, index: DirIndex | None = None) -> 
         else:
             dest.parent.mkdir(parents=True, exist_ok=True)
         os.link(str(child), str(dest))
+        created_any = True
         if index is not None:
             index.remember(dest)
+    if not created_any and not excluded:
+        if index is not None:
+            index.ensure_dir(target)
+        else:
+            target.mkdir(parents=True, exist_ok=True)
 
 
 def is_within(path: Path, root: Path) -> bool:
@@ -298,6 +309,7 @@ def move_one(
     index: DirIndex | None = None,
     resolved: tuple[Path | None, Path | None, Path, Path] | None = None,
     transfer_mode: str = "move",
+    exclude: set[str] | None = None,
 ) -> tuple[str, Path, str]:
     """移动或硬链接单个文件或目录，返回 (done/skipped/failed/conflict, 实际目标, 说明)。
 
@@ -358,7 +370,7 @@ def move_one(
             target.parent.mkdir(parents=True, exist_ok=True)
         if mode == "hardlink":
             if source.is_dir():
-                _hardlink_dir(source, target, index)
+                _hardlink_dir(source, target, index, exclude=exclude)
             else:
                 os.link(str(source), str(target))
         else:
@@ -564,8 +576,19 @@ def execute_rows(
                 progress_cb(item["seq"], item)
             continue
 
+        exclude = (
+            {str(Path(p)) for p in row.get("extracted_paths") or []}
+            if row.get("category") == "folder" and row.get("extracted_paths")
+            else None
+        )
         status, final_target, message = move_one(
-            source, target, policy, group_source, group_target, transfer_mode=mode
+            source,
+            target,
+            policy,
+            group_source,
+            group_target,
+            transfer_mode=mode,
+            exclude=exclude,
         )
         item["status"] = status
         item["target_path"] = str(final_target)
@@ -604,6 +627,7 @@ def execute_item(
     policy: str,
     index: DirIndex | None = None,
     transfer_mode: str = "move",
+    exclude: set[str] | None = None,
 ) -> tuple[str, str, str]:
     """执行一条已经落库的执行计划（一个文件或一个目录），返回 (状态, 最终目标, 说明)。"""
     mode = normalize_transfer_mode(transfer_mode)
@@ -647,6 +671,7 @@ def execute_item(
         index=index,
         resolved=(source_r, target_r, source_root_r, target_root_r),
         transfer_mode=mode,
+        exclude=exclude,
     )
     if choice == "overwrite" and status == "done":
         message = "已覆盖目标（原内容已永久删除）"
@@ -761,6 +786,7 @@ def undo_items(
     low_io: bool = False,
     transfer_mode: str = "move",
     item_delay_ms: int = 0,
+    throttle_checker: Callable[[Path, Path], bool] | None = None,
 ) -> list[dict]:
     """按逆序撤销已执行的条目：移动模式移回原路径，硬链接模式安全删除目标硬链接。"""
     mode = normalize_transfer_mode(transfer_mode)
@@ -835,6 +861,8 @@ def undo_items(
         )
         if status == "done" and not keep_empty_dirs:
             remove_empty_parents(target, group_target)
-        if item_delay_ms > 0:
+        if item_delay_ms > 0 and (
+            throttle_checker is None or throttle_checker(target, original)
+        ):
             sleep_jitter_ms(item_delay_ms)
     return results

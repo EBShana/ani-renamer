@@ -210,7 +210,10 @@ def build_preview(
             continue
         if row.get("special_folder") and special_video_policy == "root":
             continue
-        kind = row["kind"] if row["kind"] in templates else "episode"
+        if row.get("special_folder") and special_video_policy == "season":
+            kind = "special"
+        else:
+            kind = row["kind"] if row["kind"] in templates else "episode"
         template = templates.get(kind) or templates.get("episode")
         ep_width = (
             episode_widths.get(_episode_scope_key(row, season_state, settings), 0)
@@ -248,7 +251,7 @@ def build_preview(
     restrict_folders = file_ids is not None or folder_ids is not None
 
     show_roots, sibling_roots, work_roots_by_work = _compute_show_roots(
-        video_rows, built, specials_name, special_video_policy
+        video_rows, built, specials_name, special_video_policy, settings
     )
 
     # 选项 A：补上特典文件夹内视频的预览落点（跟着整个文件夹搬、不改名）

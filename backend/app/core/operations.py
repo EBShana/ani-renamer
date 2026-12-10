@@ -44,7 +44,13 @@ from .executor import (
 )
 from .lexicon import special_dir_name_set
 from .scraper import scrape_operation
-from .throttle import is_rate_limit_error, item_delay_ms as configured_item_delay_ms, sleep_jitter_ms
+from .throttle import (
+    is_low_io_for_paths,
+    is_rate_limit_error,
+    item_delay_ms as configured_item_delay_ms,
+    should_throttle_paths,
+    sleep_jitter_ms,
+)
 
 BATCH_SIZE = 100
 ACTIVE_STATUSES = ("queued", "running", "paused")
@@ -75,25 +81,41 @@ def configured_batch_size() -> int:
     return _batch_settings()[0]
 
 
-def _write_move_markers(operation_id: str) -> None:
-    """移动完成后再写 .ignore / .nomedia，避免在原特典目录里留下空标记文件。
+def _write_move_markers(
+    operation_id: str,
+    settings: dict | None = None,
+    transfer_mode: str = "move",
+) -> None:
+    """移动或硬链接完成后在目标特典目录写 .ignore / .nomedia，绝不改动源目录。
 
     设置项选 B（特典视频进 Season 00 并改名）时不写标记。
     """
-    settings = load_settings()
+    settings = settings if settings is not None else load_settings()
     if not bool(settings.get("parse.write_ignore_markers", True)):
         return
     if str(settings.get("execution.special_video_policy") or "root") != "root":
         return
+    mode = normalize_transfer_mode(transfer_mode)
     names = special_dir_name_set(settings.get("parse.special_dir_names") or "")
     markers = [
         item.strip()
         for item in str(settings.get("parse.ignore_marker_files") or ".ignore,.nomedia").split(",")
         if item.strip()
     ]
+    done_items = operation_done_items(operation_id)
+    # 硬链接模式下收集所有涉及的源目录路径，确保无论组配置如何都不会向源目录写入标记
+    protected_source_dirs: set[str] = set()
+    if mode == "hardlink":
+        for item in done_items:
+            origin = Path(str(item.get("original_path") or ""))
+            if not origin.name:
+                continue
+            protected_source_dirs.add(str(origin.parent))
+            if item.get("category") == "folder":
+                protected_source_dirs.add(str(origin))
     written: set[str] = set()
     created: list[str] = []
-    for item in operation_done_items(operation_id):
+    for item in done_items:
         target = Path(str(item.get("target_path") or ""))
         if not target.name:
             continue
@@ -116,6 +138,8 @@ def _write_move_markers(operation_id: str) -> None:
                 folder = target
         if folder is None:
             continue
+        if str(folder) in protected_source_dirs:
+            continue
         if str(folder) in written or not folder.is_dir():
             continue
         written.add(str(folder))
@@ -136,6 +160,21 @@ def _write_move_markers(operation_id: str) -> None:
             if text not in known:
                 known.append(text)
         update_operation_summary(operation_id, {"written_markers": known})
+
+
+def collect_extracted_by_folder(rows: list[dict]) -> dict[str, list[str]]:
+    """收集每个特典文件夹中被单独抽进 Season 00 的视频路径，供文件夹冲突解决时跳过，避免重复硬链接或移动。"""
+    result: dict[str, list[str]] = {}
+    for row in rows:
+        if row.get("category") != "folder" or row.get("action") != "rename":
+            continue
+        extracted = row.get("extracted_paths") or []
+        if not extracted:
+            continue
+        src = str(Path(str(row.get("original_path") or "")))
+        if src:
+            result[src] = [str(Path(item)) for item in extracted if item]
+    return result
 
 
 def build_plan(rows: list[dict]) -> list[dict]:
@@ -490,7 +529,7 @@ class OperationManager:
         mode = normalize_transfer_mode(transfer_mode)
         low_io = bool(load_settings().get("execution.network_drive_mode"))
         try:
-            _write_move_markers(operation_id)
+            _write_move_markers(operation_id, transfer_mode=mode)
         except Exception:
             # 标记文件写失败不影响执行结果
             pass
@@ -592,6 +631,11 @@ class OperationManager:
         operation = get_operation(operation_id)
         summary = (operation or {}).get("summary") or {}
         mode = normalize_transfer_mode(transfer_mode or summary.get("transfer_mode"))
+        extracted_by_folder = (
+            summary.get("extracted_by_folder")
+            if isinstance(summary.get("extracted_by_folder"), dict)
+            else {}
+        )
         groups = list(summary.get("groups") or [])
         group_map = build_group_map(groups, get_media_root())
         media_root = get_media_root()
@@ -599,7 +643,13 @@ class OperationManager:
         batch_index = int((operation or {}).get("batch_index") or 0)
         batch_size, batch_delay, retry_times, retry_backoff = _batch_settings()
         settings_now = load_settings()
-        low_io = bool(settings_now.get("execution.network_drive_mode"))
+        group_paths = [
+            p
+            for g in groups
+            for p in (g.get("source"), g.get("target"))
+            if p
+        ]
+        low_io = is_low_io_for_paths(settings_now, *group_paths)
         per_item_delay = configured_item_delay_ms(settings_now)
         # 整个任务共用一个目录名单缓存，避免每个文件都重新列一遍目标目录；
         # 网盘模式下这个缓存还会跳过重复的 mkdir。
@@ -648,10 +698,17 @@ class OperationManager:
                     break
                 batch_index += 1
                 update_operation_progress(operation_id, processed, "", batch_index)
+                batch_throttled = False
                 for item in batch:
                     if self._cancel.is_set():
                         self._mark_cancelled(operation_id)
                         return
+                    item_exclude: set[str] | None = None
+                    if item.get("category") == "folder" and extracted_by_folder:
+                        folder_key = str(Path(str(item.get("original_path") or "")))
+                        raw_excluded = extracted_by_folder.get(folder_key)
+                        if isinstance(raw_excluded, list) and raw_excluded:
+                            item_exclude = {str(Path(p)) for p in raw_excluded if p}
                     status, target, text = _execute_with_retry(
                         item,
                         group_map,
@@ -661,6 +718,7 @@ class OperationManager:
                         retry_backoff,
                         index,
                         mode,
+                        exclude=item_exclude,
                     )
                     processed += 1
                     # 条目状态 + 整体进度只提交一次；在 Windows 挂载盘上每次提交都要 fsync，
@@ -681,10 +739,17 @@ class OperationManager:
                         refresh_summary(operation_id)
                         _release_run(operation_id, "paused")
                         return
-                    if per_item_delay > 0:
-                        sleep_jitter_ms(per_item_delay)
-                # 批与批之间等待：网盘场景可减少同时进行的请求量
-                if batch_delay > 0 and pending_operation_items(operation_id, limit=1):
+                    item_throttled = should_throttle_paths(
+                        settings_now,
+                        item.get("original_path"),
+                        target or item.get("target_path"),
+                    )
+                    if item_throttled:
+                        batch_throttled = True
+                        if per_item_delay > 0:
+                            sleep_jitter_ms(per_item_delay)
+                # 批与批之间等待：仅当本批涉及网盘限速地址时生效
+                if batch_delay > 0 and batch_throttled and pending_operation_items(operation_id, limit=1):
                     time.sleep(batch_delay)
             write_conn.close()
             self._finish(operation_id, policy, groups, keep_empty_dirs, mode)
@@ -716,9 +781,12 @@ def _execute_with_retry(
     retry_backoff: int,
     index: DirIndex | None = None,
     transfer_mode: str = "move",
+    exclude: set[str] | None = None,
 ) -> tuple[str, str, str]:
     """移动或硬链接失败时按设置重试；跨卷/文件名/路径类永久错误不重试。"""
-    status, target, text = execute_item(item, group_map, media_root, policy, index, transfer_mode)
+    status, target, text = execute_item(
+        item, group_map, media_root, policy, index, transfer_mode, exclude=exclude
+    )
     attempt = 0
     while (
         status == "failed"
@@ -735,7 +803,9 @@ def _execute_with_retry(
             # 命中限流时按指数退避加长冷却时间，避免硬顶风控
             wait_sec = base_wait * (2 ** (attempt - 1)) if is_rate_limit_error(text) else base_wait * attempt
             time.sleep(min(wait_sec, 120))
-        status, target, text = execute_item(item, group_map, media_root, policy, index, transfer_mode)
+        status, target, text = execute_item(
+            item, group_map, media_root, policy, index, transfer_mode, exclude=exclude
+        )
     return status, target, text
 
 
